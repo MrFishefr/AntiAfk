@@ -461,33 +461,42 @@ local Window = WindUI:CreateWindow({
 pcall(function()
     Window:EditOpenButton({ Enabled = false })
 end)
-task.delay(0.12, function()
-    pcall(function() Window:Close() end)
-end)
 
 -- Создаём кастомный перетаскиваемый кружок снизу слева
 local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
 local ToggleGui = Instance.new("ScreenGui")
 ToggleGui.Name = "ChasiMacroFloatingToggle"
 ToggleGui.ResetOnSpawn = false
+ToggleGui.DisplayOrder = 999999 -- поверх всех окон WindUI
+ToggleGui.IgnoreGuiInset = true
 ToggleGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
 pcall(function()
     if protectgui then protectgui(ToggleGui) elseif syn and syn.protect_gui then syn.protect_gui(ToggleGui) end
 end)
-ToggleGui.Parent = (gethui and gethui()) or CoreGui
+
+local okParent = pcall(function()
+    ToggleGui.Parent = (gethui and gethui()) or CoreGui
+end)
+if not okParent or not ToggleGui.Parent then
+    ToggleGui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+end
 
 local CircleBtn = Instance.new("ImageButton")
 CircleBtn.Name = "FloatingCircle"
 CircleBtn.Size = UDim2.fromOffset(46, 46)
-CircleBtn.Position = UDim2.new(0, 24, 1, -74) -- снизу слева
+CircleBtn.Position = UDim2.new(0, 24, 1, -74)
 CircleBtn.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
 CircleBtn.BorderSizePixel = 0
 CircleBtn.AutoButtonColor = false
 CircleBtn.Image = ""
+CircleBtn.ZIndex = 10
 CircleBtn.Parent = ToggleGui
 
 local Corner = Instance.new("UICorner")
-Corner.CornerRadius = UDim.new(1, 0) -- идеальный круг
+Corner.CornerRadius = UDim.new(1, 0)
 Corner.Parent = CircleBtn
 
 local Stroke = Instance.new("UIStroke")
@@ -507,9 +516,10 @@ InnerLabel.Text = "CM"
 InnerLabel.Font = Enum.Font.GothamBold
 InnerLabel.TextSize = 15
 InnerLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+InnerLabel.ZIndex = 11
 InnerLabel.Parent = CircleBtn
 
--- Логика перетаскивания + открытие/закрытие по клику без случайного срабатывания при драге
+-- Логика перетаскивания + открытие/закрытие по клику
 local dragging, dragStart, startPos, moved = false, nil, nil, false
 
 CircleBtn.InputBegan:Connect(function(input)
@@ -541,13 +551,15 @@ UserInputService.InputEnded:Connect(function(input)
         if dragging then
             dragging = false
             if not moved then
-                pcall(function() Window:Toggle() end)
+                local toggled = pcall(function() Window:Toggle() end)
+                if not toggled then
+                    pcall(function() Window:Open() end)
+                end
             end
         end
     end
 end)
 
--- Уведомление при успешном инжекте
 notify("Chasi's Macro", "Script Ready!", "sparkles", 4)
 
 local TabLobby    = Window:Tab({Title = "Lobby",    Icon = "home"})
@@ -558,6 +570,16 @@ local TabMacro    = Window:Tab({Title = "Macro",    Icon = "cpu"})
 local TabWebhook  = Window:Tab({Title = "Webhook",  Icon = "webhook"})
 local TabMisc     = Window:Tab({Title = "Misc",     Icon = "sliders"})
 local TabSettings = Window:Tab({Title = "Settings", Icon = "settings"})
+
+-- Закрываем окно ПОСЛЕ создания всех вкладок
+task.defer(function()
+    task.wait(0.25)
+    local closed = pcall(function() Window:Close() end)
+    if not closed then
+        pcall(function() Window:Toggle() end)
+    end
+end)
+
 
 -- ==========================================
 -- 5. ВКЛАДКА LOBBY

@@ -23,6 +23,8 @@ if getgenv().AA_Hub_Running_Job == game.JobId and game.JobId ~= "" then
     return
 end
 getgenv().AA_Hub_Running_Job = game.JobId
+-- предыдущий queue_on_teleport уже сработал (мы в новом job) — разрешаем поставить его заново
+getgenv().AA_Hub_TeleportQueued = false
 
 getgenv().AA_Hub_Session = (getgenv().AA_Hub_Session or 0) + 1
 local CURRENT_SESSION = getgenv().AA_Hub_Session
@@ -110,6 +112,7 @@ local Config = {
     ArenaMode = "Floor Climb",
     ArenaFloor = 1,
     ArenaDifficulty = "Normal",
+    PendingArenaStart = false,
     AutoArenaJoin = false,
     AutoUseHordes = "Ask",
     AutoVoteStart = false,
@@ -881,6 +884,23 @@ end
 dbg("section 7: Events tab")
 local SecArena = TabEvents:Section({Title = "Heaven's Stadium", Opened = true})
 
+-- Лобби и Heaven's Stadium — один PlaceId (8304191830), но РАЗНЫЕ JobId.
+-- При переходе через arena_lobby_enter сервер телепортирует в другой job,
+-- поэтому определяем локацию по высоте персонажа: мейн-лобби ~Y 192, арена-лобби ~Y 645.
+local function getArenaLocation()
+    if game.PlaceId ~= 8304191830 then return "match" end
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return nil end
+    if hrp.Position.Y > 450 then return "arena" else return "lobby" end
+end
+
+local function setArenaPending(v)
+    getgenv().AA_PendingArenaStart = v
+    Config.PendingArenaStart = v
+    saveConfig()
+end
+
 local function getArenaPortalArgs()
     return {
         mode = (Config.ArenaMode == "Survival") and "survival" or "climb",
@@ -901,12 +921,33 @@ local function startArenaMode()
     return ok2 and res2 ~= false
 end
 
+-- Переход из мейн-лобби в job Heaven's Stadium (сервер телепортирует в новый job).
+-- После телепорта скрипт перезапустится через queue_on_teleport и увидит PendingArenaStart.
+local function enterArenaLobby()
+    local now = tick()
+    if getgenv().AA_LastArenaEnter and (now - getgenv().AA_LastArenaEnter) < 15 then
+        return false
+    end
+    getgenv().AA_LastArenaEnter = now
+    setArenaPending(true)
+    dbg("arena_lobby_enter(1, false) -> teleport to arena job")
+    safeInvoke("arena_lobby_enter", 1, false)
+    return true
+end
+
 local function teleportToHeavensStadium()
     notify("Heaven's Stadium", "Opening portal to Heaven's Stadium...", "trophy", 3)
     task.spawn(function()
-        safeInvoke("arena_lobby_enter", 1, false)
-        task.wait(0.3)
-        startArenaMode()
+        local loc = getArenaLocation()
+        dbg("teleportToHeavensStadium: loc=" .. tostring(loc))
+        if loc == "arena" then
+            setArenaPending(true)
+            if startArenaMode() then
+                setArenaPending(false)
+            end
+        elseif loc == "lobby" then
+            enterArenaLobby()
+        end
     end)
 end
 
@@ -958,6 +999,7 @@ SecArena:Toggle({
     Value = Config.AutoArenaJoin,
     Callback = function(v)
         Config.AutoArenaJoin = v
+        if not v then setArenaPending(false) end
         saveConfig()
     end
 })
@@ -1691,10 +1733,20 @@ task.spawn(function()
             if Config.AutoJoin and (tick() - lastJoinAttempt >= 7) then
                 runJoinStep()
             end
-            if Config.AutoArenaJoin and (tick() - lastArenaAttempt >= 7) then
-                lastArenaAttempt = tick()
-                dbg("auto arena join: " .. tostring(Config.ArenaMode))
-                startArenaMode()
+            local arenaLoc = getArenaLocation()
+            local arenaWanted = Config.AutoArenaJoin or getgenv().AA_PendingArenaStart or Config.PendingArenaStart
+            if arenaWanted and arenaLoc and (tick() - lastArenaAttempt >= 7) then
+                if arenaLoc == "arena" then
+                    lastArenaAttempt = tick()
+                    dbg("auto arena start: " .. tostring(Config.ArenaMode) .. " floor " .. tostring(Config.ArenaFloor))
+                    if startArenaMode() then
+                        setArenaPending(false)
+                    end
+                elseif arenaLoc == "lobby" then
+                    lastArenaAttempt = tick()
+                    dbg("auto arena: entering arena job...")
+                    enterArenaLobby()
+                end
             end
         end
     end

@@ -141,11 +141,11 @@ local function loadConfig()
     end
 end
 
-local function parseDropVal(val)
+function parseDropVal(val)
     if type(val) == "table" then
-        return tostring(val[1] or val.Title or val.Value or "")
+        return tostring(val.Title or val.Value or val[1] or "")
     end
-    return tostring(val)
+    return tostring(val or "")
 end
 
 loadConfig()

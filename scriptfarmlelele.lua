@@ -947,7 +947,7 @@ SecGame:Button({
 -- ==========================================
 -- 9. ВКЛАДКА MACRO
 -- ==========================================
-dbg("section 9: Macro tab")
+dbg("section 9: Macro tab v2")
 local SecMacro = TabMacro:Section({Title = "Money-Based Macro System", Opened = true})
 local MacroDropdown
 

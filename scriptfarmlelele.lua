@@ -108,6 +108,8 @@ local Config = {
     AutoMatchmaking = false,
     AutoSolveCaptcha = true,
     ArenaMode = "Floor Climb",
+    ArenaFloor = 1,
+    ArenaDifficulty = "Normal",
     AutoArenaJoin = false,
     AutoUseHordes = "Ask",
     AutoVoteStart = false,
@@ -461,42 +463,33 @@ local Window = WindUI:CreateWindow({
 pcall(function()
     Window:EditOpenButton({ Enabled = false })
 end)
+task.delay(0.12, function()
+    pcall(function() Window:Close() end)
+end)
 
 -- Создаём кастомный перетаскиваемый кружок снизу слева
 local UserInputService = game:GetService("UserInputService")
-local CoreGui = game:GetService("CoreGui")
-
 local ToggleGui = Instance.new("ScreenGui")
 ToggleGui.Name = "ChasiMacroFloatingToggle"
 ToggleGui.ResetOnSpawn = false
-ToggleGui.DisplayOrder = 999999 -- поверх всех окон WindUI
-ToggleGui.IgnoreGuiInset = true
 ToggleGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-
 pcall(function()
     if protectgui then protectgui(ToggleGui) elseif syn and syn.protect_gui then syn.protect_gui(ToggleGui) end
 end)
-
-local okParent = pcall(function()
-    ToggleGui.Parent = (gethui and gethui()) or CoreGui
-end)
-if not okParent or not ToggleGui.Parent then
-    ToggleGui.Parent = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
-end
+ToggleGui.Parent = (gethui and gethui()) or CoreGui
 
 local CircleBtn = Instance.new("ImageButton")
 CircleBtn.Name = "FloatingCircle"
 CircleBtn.Size = UDim2.fromOffset(46, 46)
-CircleBtn.Position = UDim2.new(0, 24, 1, -74)
+CircleBtn.Position = UDim2.new(0, 24, 1, -74) -- снизу слева
 CircleBtn.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
 CircleBtn.BorderSizePixel = 0
 CircleBtn.AutoButtonColor = false
 CircleBtn.Image = ""
-CircleBtn.ZIndex = 10
 CircleBtn.Parent = ToggleGui
 
 local Corner = Instance.new("UICorner")
-Corner.CornerRadius = UDim.new(1, 0)
+Corner.CornerRadius = UDim.new(1, 0) -- идеальный круг
 Corner.Parent = CircleBtn
 
 local Stroke = Instance.new("UIStroke")
@@ -516,10 +509,9 @@ InnerLabel.Text = "CM"
 InnerLabel.Font = Enum.Font.GothamBold
 InnerLabel.TextSize = 15
 InnerLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
-InnerLabel.ZIndex = 11
 InnerLabel.Parent = CircleBtn
 
--- Логика перетаскивания + открытие/закрытие по клику
+-- Логика перетаскивания + открытие/закрытие по клику без случайного срабатывания при драге
 local dragging, dragStart, startPos, moved = false, nil, nil, false
 
 CircleBtn.InputBegan:Connect(function(input)
@@ -551,15 +543,13 @@ UserInputService.InputEnded:Connect(function(input)
         if dragging then
             dragging = false
             if not moved then
-                local toggled = pcall(function() Window:Toggle() end)
-                if not toggled then
-                    pcall(function() Window:Open() end)
-                end
+                pcall(function() Window:Toggle() end)
             end
         end
     end
 end)
 
+-- Уведомление при успешном инжекте
 notify("Chasi's Macro", "Script Ready!", "sparkles", 4)
 
 local TabLobby    = Window:Tab({Title = "Lobby",    Icon = "home"})
@@ -570,16 +560,6 @@ local TabMacro    = Window:Tab({Title = "Macro",    Icon = "cpu"})
 local TabWebhook  = Window:Tab({Title = "Webhook",  Icon = "webhook"})
 local TabMisc     = Window:Tab({Title = "Misc",     Icon = "sliders"})
 local TabSettings = Window:Tab({Title = "Settings", Icon = "settings"})
-
--- Закрываем окно ПОСЛЕ создания всех вкладок
-task.defer(function()
-    task.wait(0.25)
-    local closed = pcall(function() Window:Close() end)
-    if not closed then
-        pcall(function() Window:Toggle() end)
-    end
-end)
-
 
 -- ==========================================
 -- 5. ВКЛАДКА LOBBY
@@ -901,41 +881,32 @@ end
 dbg("section 7: Events tab")
 local SecArena = TabEvents:Section({Title = "Heaven's Stadium", Opened = true})
 
+local function getArenaPortalArgs()
+    return {
+        mode = (Config.ArenaMode == "Survival") and "survival" or "climb",
+        floor = tonumber(Config.ArenaFloor) or 1,
+        difficulty = Config.ArenaDifficulty or "Normal"
+    }
+end
+
+local function startArenaMode()
+    local args = getArenaPortalArgs()
+    dbg("open_arena_portal " .. HttpService:JSONEncode(args))
+    local ok, res = safeInvoke("open_arena_portal", args)
+    dbg("open_arena_portal -> " .. tostring(ok) .. " / " .. tostring(res))
+    if not ok or res == false then return false end
+    task.wait(0.5)
+    local ok2, res2 = safeInvoke("request_start_game", "_lobbytemplateportal1")
+    dbg("request_start_game -> " .. tostring(ok2) .. " / " .. tostring(res2))
+    return ok2 and res2 ~= false
+end
+
 local function teleportToHeavensStadium()
     notify("Heaven's Stadium", "Opening portal to Heaven's Stadium...", "trophy", 3)
     task.spawn(function()
-        local selectedMode = parseDropVal(Config.ArenaMode)
-        local modeKey = (selectedMode == "Survival") and "survival" or "climb"
-
-        local payload = {
-            mode = modeKey,
-            difficulty = Config.ArenaDifficulty or "Normal",
-            floor = tonumber(Config.ArenaFloor) or 1
-        }
-
-        local ok, res = pcall(function()
-            return safeInvoke("open_arena_portal", payload)
-        end)
-
-        if not ok then
-            warn("[Heaven's Stadium] Invoke error:", res)
-        end
-
-        task.wait(0.8)
-        local char = LocalPlayer.Character
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        if hrp then
-            for _, obj in ipairs(workspace:GetDescendants()) do
-                local n = obj.Name:lower()
-                if (n:find("arena") or n:find("heaven")) and (n:find("portal") or n:find("teleport") or n:find("gate")) then
-                    local okP, cf = pcall(function() return obj:GetPivot() end)
-                    if okP and cf then
-                        hrp.CFrame = cf + Vector3.new(0, 2.5, 0)
-                        break
-                    end
-                end
-            end
-        end
+        safeInvoke("arena_lobby_enter", 1, false)
+        task.wait(0.3)
+        startArenaMode()
     end)
 end
 
@@ -954,6 +925,28 @@ SecArena:Dropdown({
     Value = parseDropVal(Config.ArenaMode),
     Callback = function(val)
         Config.ArenaMode = parseDropVal(val)
+        saveConfig()
+    end
+})
+
+SecArena:Input({
+    Title = "Floor (Floor Climb)",
+    Placeholder = "1",
+    Icon = "layers",
+    Value = tostring(Config.ArenaFloor or 1),
+    Callback = function(txt)
+        local n = tonumber(tostring(txt):match("%d+"))
+        Config.ArenaFloor = n and math.max(1, n) or 1
+        saveConfig()
+    end
+})
+
+SecArena:Dropdown({
+    Title = "Arena Difficulty",
+    Values = {"Normal", "Hard"},
+    Value = parseDropVal(Config.ArenaDifficulty),
+    Callback = function(val)
+        Config.ArenaDifficulty = parseDropVal(val)
         saveConfig()
     end
 })
@@ -1627,6 +1620,7 @@ end
 
 local joinInProgress = false
 local lastJoinAttempt = 0
+local lastArenaAttempt = 0
 
 runJoinStep = function()
     if joinInProgress or not Config.AutoJoin or game.PlaceId ~= 8304191830 then return end
@@ -1697,18 +1691,10 @@ task.spawn(function()
             if Config.AutoJoin and (tick() - lastJoinAttempt >= 7) then
                 runJoinStep()
             end
-            if Config.AutoArenaJoin and (tick() - lastJoinAttempt >= 7) then
-                lastJoinAttempt = tick()
-                local arenaLevel = (Config.ArenaMode == "Survival") and "heavens_arena_survival" or "heavens_arena_climb"
-                local portal, inside = findRealStoryPortal()
-                local pName = portal and portal.Name or "_lobbytemplateportal1"
-                if not inside then
-                    safeInvoke("request_join_lobby", pName)
-                end
-                local okL, resL = safeInvoke("request_lock_level", pName, arenaLevel, true, "Normal")
-                if okL and resL ~= false then
-                    safeInvoke("request_start_game", pName)
-                end
+            if Config.AutoArenaJoin and (tick() - lastArenaAttempt >= 7) then
+                lastArenaAttempt = tick()
+                dbg("auto arena join: " .. tostring(Config.ArenaMode))
+                startArenaMode()
             end
         end
     end

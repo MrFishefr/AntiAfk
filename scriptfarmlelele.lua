@@ -717,7 +717,6 @@ SecJoiner:Dropdown({
                     StageDropdown:Refresh(getStageNamesForMode(modeStr))
                 end
                 if StageDropdown.Select then
-Используйте код с осторожностью.
 StageDropdown:Select(stages[1].name)
 end
 end

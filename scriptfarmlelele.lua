@@ -18,6 +18,12 @@ local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
 local CoreGui = game:GetService("CoreGui")
 
+if getgenv().AA_Hub_Running_Job == game.JobId and game.JobId ~= "" then
+    warn("[AA-DEBUG] Already injected in this server, skipping duplicate.")
+    return
+end
+getgenv().AA_Hub_Running_Job = game.JobId
+
 getgenv().AA_Hub_Session = (getgenv().AA_Hub_Session or 0) + 1
 local CURRENT_SESSION = getgenv().AA_Hub_Session
 
@@ -171,9 +177,11 @@ end
 
 local function queueAutoExec()
     if not Config.AutoExecEnabled then return end
-    if SCRIPT_URL:find("ТВОЙ_НИК") then return end -- защита от незаменённого URL
+    if getgenv().AA_Hub_TeleportQueued then return end
+    if SCRIPT_URL:find("ТВОЙ_НИК") then return end
     local qot = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
     if qot then
+        getgenv().AA_Hub_TeleportQueued = true
         pcall(qot, buildLoaderCode())
     end
 end
@@ -449,6 +457,98 @@ local Window = WindUI:CreateWindow({
     SideBarWidth = 165,
     HasOutline = true
 })
+
+pcall(function()
+    Window:EditOpenButton({ Enabled = false })
+end)
+task.delay(0.12, function()
+    pcall(function() Window:Close() end)
+end)
+
+-- Создаём кастомный перетаскиваемый кружок снизу слева
+local UserInputService = game:GetService("UserInputService")
+local ToggleGui = Instance.new("ScreenGui")
+ToggleGui.Name = "ChasiMacroFloatingToggle"
+ToggleGui.ResetOnSpawn = false
+ToggleGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+pcall(function()
+    if protectgui then protectgui(ToggleGui) elseif syn and syn.protect_gui then syn.protect_gui(ToggleGui) end
+end)
+ToggleGui.Parent = (gethui and gethui()) or CoreGui
+
+local CircleBtn = Instance.new("ImageButton")
+CircleBtn.Name = "FloatingCircle"
+CircleBtn.Size = UDim2.fromOffset(46, 46)
+CircleBtn.Position = UDim2.new(0, 24, 1, -74) -- снизу слева
+CircleBtn.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+CircleBtn.BorderSizePixel = 0
+CircleBtn.AutoButtonColor = false
+CircleBtn.Image = ""
+CircleBtn.Parent = ToggleGui
+
+local Corner = Instance.new("UICorner")
+Corner.CornerRadius = UDim.new(1, 0) -- идеальный круг
+Corner.Parent = CircleBtn
+
+local Stroke = Instance.new("UIStroke")
+Stroke.Thickness = 2
+Stroke.Color = Color3.fromRGB(255, 255, 255)
+Stroke.Parent = CircleBtn
+
+local Grad = Instance.new("UIGradient")
+Grad.Color = ColorSequence.new(Color3.fromHex("40c9ff"), Color3.fromHex("e81cff"))
+Grad.Rotation = 45
+Grad.Parent = Stroke
+
+local InnerLabel = Instance.new("TextLabel")
+InnerLabel.Size = UDim2.fromScale(1, 1)
+InnerLabel.BackgroundTransparency = 1
+InnerLabel.Text = "CM"
+InnerLabel.Font = Enum.Font.GothamBold
+InnerLabel.TextSize = 15
+InnerLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+InnerLabel.Parent = CircleBtn
+
+-- Логика перетаскивания + открытие/закрытие по клику без случайного срабатывания при драге
+local dragging, dragStart, startPos, moved = false, nil, nil, false
+
+CircleBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        moved = false
+        dragStart = input.Position
+        startPos = CircleBtn.Position
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        if delta.Magnitude > 5 then
+            moved = true
+        end
+        CircleBtn.Position = UDim2.new(
+            startPos.X.Scale,
+            startPos.X.Offset + delta.X,
+            startPos.Y.Scale,
+            startPos.Y.Offset + delta.Y
+        )
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        if dragging then
+            dragging = false
+            if not moved then
+                pcall(function() Window:Toggle() end)
+            end
+        end
+    end
+end)
+
+-- Уведомление при успешном инжекте
+notify("Chasi's Macro", "Script Ready!", "sparkles", 4)
 
 local TabLobby    = Window:Tab({Title = "Lobby",    Icon = "home"})
 local TabJoiner   = Window:Tab({Title = "Joiner",   Icon = "play"})
@@ -1755,4 +1855,11 @@ LocalPlayer.OnTeleport:Connect(function()
     queueAutoExec()
 end)
 
+task.delay(0.15, function()
+    pcall(function()
+        Window:SelectTab(1)
+    end)
+end)
+
 dbg("script fully loaded")
+

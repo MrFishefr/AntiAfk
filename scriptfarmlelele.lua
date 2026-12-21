@@ -904,14 +904,30 @@ local SecArena = TabEvents:Section({Title = "Heaven's Stadium", Opened = true})
 local function teleportToHeavensStadium()
     notify("Heaven's Stadium", "Opening portal to Heaven's Stadium...", "trophy", 3)
     task.spawn(function()
-        safeInvoke("open_arena_portal", "heavens_arena_climb")
+        local selectedMode = parseDropVal(Config.ArenaMode)
+        local modeKey = (selectedMode == "Survival") and "survival" or "climb"
+
+        local payload = {
+            mode = modeKey,
+            difficulty = Config.ArenaDifficulty or "Normal",
+            floor = tonumber(Config.ArenaFloor) or 1
+        }
+
+        local ok, res = pcall(function()
+            return safeInvoke("open_arena_portal", payload)
+        end)
+
+        if not ok then
+            warn("[Heaven's Stadium] Invoke error:", res)
+        end
+
         task.wait(0.8)
         local char = LocalPlayer.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         if hrp then
             for _, obj in ipairs(workspace:GetDescendants()) do
                 local n = obj.Name:lower()
-                if (n:find("arena") or n:find("heaven")) and (n:find("portal") or n:find("teleport")) then
+                if (n:find("arena") or n:find("heaven")) and (n:find("portal") or n:find("teleport") or n:find("gate")) then
                     local okP, cf = pcall(function() return obj:GetPivot() end)
                     if okP and cf then
                         hrp.CFrame = cf + Vector3.new(0, 2.5, 0)

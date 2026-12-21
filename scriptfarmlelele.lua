@@ -575,6 +575,113 @@ SecSummon:Toggle({
     end
 })
 
+-- ==========================================
+-- 6. ВКЛАДКА JOINER (БЕЗ HEAVEN'S STADIUM)
+-- ==========================================
+dbg("section 6: Joiner tab")
+local RAW_JOINER_DB = {
+    ["Story"] = {
+        {id = "namek", name = "Planet Greenie (Namek)"},
+        {id = "aot", name = "Walled City (AOT)"},
+        {id = "demonslayer", name = "Snowy Town (Demon Slayer)"},
+        {id = "naruto", name = "Sand Village (Naruto)"},
+        {id = "marineford", name = "Navy Bay (Marineford)"},
+        {id = "tokyoghoul", name = "Fiend City (Tokyo Ghoul)"},
+        {id = "hueco", name = "Spirit World (Bleach)"},
+        {id = "hxhant", name = "Ant Kingdom (HXH)"},
+        {id = "magnolia", name = "Magic Town (Fairy Tail)"},
+        {id = "jjk", name = "Haunted Academy (JJK)"},
+        {id = "clover", name = "Magic Hills (Clover)"},
+        {id = "jojo", name = "Space Center (JoJo)"},
+        {id = "opm", name = "Alien Spaceship (OPM)"},
+        {id = "7ds", name = "Fabled Kingdom (7DS)"},
+        {id = "sao", name = "Virtual Dungeon (SAO)"},
+        {id = "mha", name = "Ruined City (MHA)"},
+        {id = "dressrosa", name = "Puppet Island (Dressrosa)"},
+        {id = "berserk", name = "Snowy Kingdom (Berserk)"},
+        {id = "overlord", name = "Dungeon Throne (Overlord)"},
+        {id = "fate", name = "Mountain Temple (Fate)"},
+        {id = "amegakure", name = "Rain Village (Amegakure)"},
+        {id = "shibuya", name = "Shibuya District (Shibuya)"}
+    },
+    ["Infinite"] = {
+        {id = "namek_infinite", name = "Planet Greenie [Infinite]"},
+        {id = "aot_infinite", name = "Walled City [Infinite]"},
+        {id = "demonslayer_infinite", name = "Snowy Town [Infinite]"},
+        {id = "naruto_infinite", name = "Sand Village [Infinite]"},
+        {id = "marineford_infinite", name = "Navy Bay [Infinite]"},
+        {id = "tokyoghoul_infinite", name = "Fiend City [Infinite]"},
+        {id = "hueco_infinite", name = "Spirit World [Infinite]"},
+        {id = "hxhant_infinite", name = "Ant Kingdom [Infinite]"},
+        {id = "magnolia_infinite", name = "Magic Town [Infinite]"},
+        {id = "jjk_infinite", name = "Haunted Academy [Infinite]"},
+        {id = "clover_infinite", name = "Magic Hills [Infinite]"},
+        {id = "jojo_infinite", name = "Space Center [Infinite]"},
+        {id = "opm_infinite", name = "Alien Spaceship [Infinite]"},
+        {id = "7ds_infinite", name = "Fabled Kingdom [Infinite]"},
+        {id = "sao_infinite", name = "Virtual Dungeon [Infinite]"},
+        {id = "mha_infinite", name = "Ruined City [Infinite]"},
+        {id = "dressrosa_infinite", name = "Puppet Island [Infinite]"},
+        {id = "berserk_infinite", name = "Snowy Kingdom [Infinite]"},
+        {id = "overlord_infinite", name = "Dungeon Throne [Infinite]"},
+        {id = "fate_infinite", name = "Mountain Temple [Infinite]"},
+        {id = "amegakure_infinite", name = "Rain Village [Infinite]"},
+        {id = "shibuya_infinite", name = "Shibuya District [Infinite]"}
+    },
+    ["Misty Village (CRD)"] = {
+        {id = "swordsmith_day", name = "Misty Village (Day Stage)"},
+        {id = "swordsmith_night", name = "Misty Village (Night Stage)"},
+        {id = "swordsmith_blood_moon", name = "Misty Village (Blood Moon)"},
+        {id = "event_tower_swordsmith", name = "Misty Tower (Event Tower)"}
+    },
+    ["Special Events"] = {
+        {id = "halloween_event", name = "Halloween: Horror Vessel"},
+        {id = "halloween2_event", name = "Halloween 2: Nightmare Hunt"},
+        {id = "summer2_event", name = "Summer Event: Summer Hunt"},
+        {id = "summer2_portal_final", name = "Summer Portal: Explosion Mage"},
+        {id = "christmas_event", name = "Christmas: Holiday Hunt"},
+        {id = "april2_event", name = "April Event: Fool's Hunt"}
+    },
+    ["Raids & Legend"] = {
+        {id = "naruto_raid_1", name = "Raid: Midnight Attack (Naruto)"},
+        {id = "aot_raid_1", name = "Raid: Extinction (AOT)"},
+        {id = "demonslayer_raid_1", name = "Raid: Demonic Invasion"},
+        {id = "fairytail_raid", name = "Raid: Heavenly Invasion"},
+        {id = "west_city_raid", name = "Raid: Cyborg Attack"},
+        {id = "jjk_raid", name = "Raid: Haunted Procession"},
+        {id = "bleach_yamamoto_raid", name = "Raid: The Fire (Yamamoto)"},
+        {id = "tournament_raid_1", name = "Raid: Universal Tournament"},
+        {id = "marineford_sengoku", name = "Raid: The Buddha"},
+        {id = "hxh_feitan", name = "Raid: The Spider"}
+    },
+    ["Towers & Dungeons"] = {
+        {id = "dungeon_default", name = "Dungeon Mode (Auto Enter)"},
+        {id = "infinite_tower", name = "Infinite Tower (Main)"}
+    }
+}
+
+if not RAW_JOINER_DB[Config.JoinMode] then
+    Config.JoinMode = "Story"
+    Config.JoinMapId = "namek"
+    Config.JoinMapName = "Planet Greenie (Namek)"
+end
+
+local function getStageNamesForMode(mode)
+    local out = {}
+    for _, st in ipairs(RAW_JOINER_DB[mode] or {}) do
+        table.insert(out, st.name)
+    end
+    return out
+end
+
+local function getStageIdByName(mode, stageName)
+    for _, st in ipairs(RAW_JOINER_DB[mode] or {}) do
+        if st.name == stageName then return st.id end
+    end
+    local first = (RAW_JOINER_DB[mode] or {})[1]
+    return first and first.id or "namek"
+end
+
 local SecJoiner = TabJoiner:Section({Title = "Stage & Pod Joiner", Opened = true})
 local runJoinStep
 
@@ -606,68 +713,67 @@ SecJoiner:Dropdown({
             Config.JoinMapId = stages[1].id
             Config.JoinMapName = stages[1].name
             if StageDropdown then
-                StageDropdown:Refresh(getStageNamesForMode(modeStr))
-                StageDropdown:Select(stages[1].name)
-            end
-        end
-        saveConfig()
-    end
+                if StageDropdown.Refresh then
+                    StageDropdown:Refresh(getStageNamesForMode(modeStr))
+                end
+                if StageDropdown.Select then
+Используйте код с осторожностью.
+StageDropdown:Select(stages[1].name)
+end
+end
+end
+saveConfig()
+end
 })
-
 StageDropdown = SecJoiner:Dropdown({
-    Title = "Stage / Event",
-    Values = getStageNamesForMode(Config.JoinMode),
-    Value = parseDropVal(Config.JoinMapName),
-    Callback = function(val)
-        local stageStr = parseDropVal(val)
-        Config.JoinMapName = stageStr
-        Config.JoinMapId = getStageIdByName(Config.JoinMode, stageStr)
-        saveConfig()
-    end
+Title = "Stage / Event",
+Values = getStageNamesForMode(Config.JoinMode),
+Value = parseDropVal(Config.JoinMapName),
+Callback = function(val)
+local stageStr = parseDropVal(val)
+Config.JoinMapName = stageStr
+Config.JoinMapId = getStageIdByName(Config.JoinMode, stageStr)
+saveConfig()
+end
 })
-
 SecJoiner:Dropdown({
-    Title = "Act (Story Only)",
-    Values = {"Act 1", "Act 2", "Act 3", "Act 4", "Act 5", "Act 6"},
-    Value = parseDropVal(Config.JoinAct),
-    Callback = function(val)
-        Config.JoinAct = parseDropVal(val)
-        saveConfig()
-    end
+Title = "Act (Story Only)",
+Values = {"Act 1", "Act 2", "Act 3", "Act 4", "Act 5", "Act 6"},
+Value = parseDropVal(Config.JoinAct),
+Callback = function(val)
+Config.JoinAct = parseDropVal(val)
+saveConfig()
+end
 })
-
 SecJoiner:Dropdown({
-    Title = "Difficulty (Story Only)",
-    Values = {"Normal", "Hard"},
-    Value = parseDropVal(Config.JoinDifficulty),
-    Callback = function(val)
-        Config.JoinDifficulty = parseDropVal(val)
-        saveConfig()
-    end
+Title = "Difficulty (Story Only)",
+Values = {"Normal", "Hard"},
+Value = parseDropVal(Config.JoinDifficulty),
+Callback = function(val)
+Config.JoinDifficulty = parseDropVal(val)
+saveConfig()
+end
 })
-
 SecJoiner:Toggle({
-    Title = "Auto Matchmaking",
-    Desc = "Use public matchmaking instead of solo pod",
-    Icon = "users",
-    Value = Config.AutoMatchmaking,
-    Callback = function(v)
-        Config.AutoMatchmaking = v
-        saveConfig()
-    end
+Title = "Auto Matchmaking",
+Desc = "Use public matchmaking instead of solo pod",
+Icon = "users",
+Value = Config.AutoMatchmaking,
+Callback = function(v)
+Config.AutoMatchmaking = v
+saveConfig()
+end
 })
-
 SecJoiner:Toggle({
-    Title = "Auto Solve Matchmaking Captcha",
-    Desc = "Auto-reads digits and submits MM captcha",
-    Icon = "shield-check",
-    Value = Config.AutoSolveCaptcha,
-    Callback = function(v)
-        Config.AutoSolveCaptcha = v
-        saveConfig()
-    end
+Title = "Auto Solve Matchmaking Captcha",
+Desc = "Auto-reads digits and submits MM captcha",
+Icon = "shield-check",
+Value = Config.AutoSolveCaptcha,
+Callback = function(v)
+Config.AutoSolveCaptcha = v
+saveConfig()
+end
 })
-
 -- ==========================================
 -- 7. ВКЛАДКА EVENTS (HEAVEN'S STADIUM)
 -- ==========================================

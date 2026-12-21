@@ -71,21 +71,6 @@ if makefolder and isfolder and not isfolder(MACRO_FOLDER) then
 end
 
 
-local SCRIPT_URL = "https://githubusercontent.com"
-local LOADER_CODE = string.format('loadstring(game:HttpGet("%s"))()', SCRIPT_URL)
-
-local function registerAutoExec()
-    if writefile then
-        pcall(function() writefile(LOADER_FILE, LOADER_CODE) end)
-    end
-    if Config.AutoExecEnabled then
-        local qot = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
-        if qot then
-            pcall(function() qot(LOADER_CODE) end)
-        end
-    end
-end
-
 
 local Config = {
     AutoGoldShop = false,
@@ -141,6 +126,35 @@ local function loadConfig()
     end
 end
 loadConfig()
+
+
+-- ==========================================
+-- 0.1 GITHUB LOADER + AUTO-EXEC ON TELEPORT
+-- ==========================================
+local SCRIPT_URL = "https://raw.githubusercontent.com/ТВОЙ_НИК/ТВОЁ_РЕПО/main/AA_Hub.lua"
+
+-- этот код выполнится в новом месте после телепорта
+local function buildLoaderCode()
+    return table.concat({
+        "task.wait(1)",
+        "repeat task.wait(0.5) until game:IsLoaded()",
+        "local ok, err = pcall(function()",
+        '    loadstring(game:HttpGet("' .. SCRIPT_URL .. '"))()',
+        "end)",
+        'if not ok then warn("[AA Hub] reload failed: " .. tostring(err)) end',
+    }, "\n")
+end
+
+local function queueAutoExec()
+    if not Config.AutoExecEnabled then return end
+    if SCRIPT_URL:find("ТВОЙ_НИК") then return end -- защита от незаменённого URL
+    local qot = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
+    if qot then
+        pcall(qot, buildLoaderCode())
+    end
+end
+
+queueAutoExec() -- ставим в очередь при каждом запуске (важно!)
 
 local function httpRequest(options)
     local req = request or http_request or (syn and syn.request) or (http and http.request)
@@ -1525,11 +1539,6 @@ end
 end
 end)
 LocalPlayer.OnTeleport:Connect(function()
-saveConfig()
-if Config.AutoExecEnabled then
-local qot = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
-if qot and readfile and isfile and isfile(LOADER_FILE) then
-pcall(function() qot(readfile(LOADER_FILE)) end)
-end
-end
+    saveConfig()
+    queueAutoExec()
 end)

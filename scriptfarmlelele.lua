@@ -140,6 +140,14 @@ local function loadConfig()
         end
     end
 end
+
+local function parseDropVal(val)
+    if type(val) == "table" then
+        return tostring(val[1] or val.Title or val.Value or "")
+    end
+    return tostring(val)
+end
+
 loadConfig()
 dbg("config loaded")
 
@@ -297,25 +305,38 @@ local function serializeVal(val, depth)
 end
 
 local function findInstance(data)
-    local best, bestDist = nil, 8
+    local best, bestDist = nil, 14
     local tPos = data.pos and Vector3.new(data.pos.x, data.pos.y, data.pos.z) or nil
-    for _, obj in ipairs(workspace:GetDescendants()) do
-        if obj.Name == data.name and (obj:IsA("Model") or obj:IsA("BasePart")) then
-            if not tPos then return obj end
-            local ok, oPos = pcall(function()
-                return obj:IsA("Model") and obj:GetPivot().Position or obj.Position
-            end)
-            if ok and oPos then
-                local dist = (oPos - tPos).Magnitude
-                if dist < bestDist then
-                    bestDist = dist
+
+    local function scanContainer(container)
+        if not container then return end
+        for _, obj in ipairs(container:GetDescendants()) do
+            if obj.Name == data.name and (obj:IsA("Model") or obj:IsA("BasePart")) then
+                if not tPos then
                     best = obj
+                    return
+                end
+                local ok, oPos = pcall(function()
+                    return obj:IsA("Model") and obj:GetPivot().Position or obj.Position
+                end)
+                if ok and oPos then
+                    local dist = (oPos - tPos).Magnitude
+                    if dist < bestDist then
+                        bestDist = dist
+                        best = obj
+                    end
                 end
             end
         end
     end
+
+    scanContainer(workspace:FindFirstChild("_UNITS"))
+    if not best then
+        scanContainer(workspace)
+    end
     return best
 end
+
 
 local function deserializeVal(val)
     if type(val) == "table" then
@@ -485,27 +506,14 @@ SecLobbyAuto:Button({
 local SecSummon = TabLobby:Section({Title = "Summon", Opened = true})
 local BannerList = {"Legacy", "EventClover", "Summer2026", "MistyVillage", "Halloween2026"}
 
-task.spawn(function()
-    local summonGui = PlayerGui:FindFirstChild("SummonGUI")
-    local bFrames = summonGui and summonGui:FindFirstChild("BannerFrames")
-    if bFrames then
-        local seen = {}
-        for _, b in ipairs(BannerList) do seen[b] = true end
-        for _, child in ipairs(bFrames:GetChildren()) do
-            if child:IsA("GuiObject") and not child:IsA("UIComponent") and not seen[child.Name] then
-                seen[child.Name] = true
-                table.insert(BannerList, child.Name)
-            end
-        end
-    end
-end)
-
 local initialSelectedBanners = {}
 for bName, isOn in pairs(Config.SelectedBanners) do
-    if isOn then table.insert(initialSelectedBanners, bName) end
+    if isOn and type(bName) == "string" then
+        table.insert(initialSelectedBanners, bName)
+    end
 end
 
-SecSummon:Dropdown({
+local BannerDropdown = SecSummon:Dropdown({
     Title = "Select Banners",
     Values = BannerList,
     Value = initialSelectedBanners,
@@ -514,8 +522,11 @@ SecSummon:Dropdown({
     Callback = function(selectedList)
         local map = {}
         if type(selectedList) == "table" then
-            for _, name in ipairs(selectedList) do
-                map[name] = true
+            for _, item in ipairs(selectedList) do
+                local name = parseDropVal(item)
+                if name ~= "" then
+                    map[name] = true
+                end
             end
         end
         Config.SelectedBanners = map
@@ -523,12 +534,32 @@ SecSummon:Dropdown({
     end
 })
 
+task.spawn(function()
+    local summonGui = PlayerGui:FindFirstChild("SummonGUI") or PlayerGui:WaitForChild("SummonGUI", 10)
+    local bFrames = summonGui and summonGui:FindFirstChild("BannerFrames")
+    if bFrames then
+        local seen = {}
+        local added = false
+        for _, b in ipairs(BannerList) do seen[b] = true end
+        for _, child in ipairs(bFrames:GetChildren()) do
+            if child:IsA("GuiObject") and not child:IsA("UIComponent") and not seen[child.Name] then
+                seen[child.Name] = true
+                table.insert(BannerList, child.Name)
+                added = true
+            end
+        end
+        if added and BannerDropdown and BannerDropdown.Refresh then
+            BannerDropdown:Refresh(BannerList)
+        end
+    end
+end)
+
 SecSummon:Dropdown({
     Title = "Summon Mode",
     Values = {"10x", "1x"},
-    Value = Config.SummonMode,
+    Value = parseDropVal(Config.SummonMode),
     Callback = function(val)
-        Config.SummonMode = val
+        Config.SummonMode = parseDropVal(val)
         saveConfig()
     end
 })
@@ -544,113 +575,6 @@ SecSummon:Toggle({
     end
 })
 
--- ==========================================
--- 6. ВКЛАДКА JOINER (БЕЗ HEAVEN'S STADIUM)
--- ==========================================
-dbg("section 6: Joiner tab")
-local RAW_JOINER_DB = {
-    ["Story"] = {
-        {id = "namek", name = "Planet Greenie (Namek)"},
-        {id = "aot", name = "Walled City (AOT)"},
-        {id = "demonslayer", name = "Snowy Town (Demon Slayer)"},
-        {id = "naruto", name = "Sand Village (Naruto)"},
-        {id = "marineford", name = "Navy Bay (Marineford)"},
-        {id = "tokyoghoul", name = "Fiend City (Tokyo Ghoul)"},
-        {id = "hueco", name = "Spirit World (Bleach)"},
-        {id = "hxhant", name = "Ant Kingdom (HXH)"},
-        {id = "magnolia", name = "Magic Town (Fairy Tail)"},
-        {id = "jjk", name = "Haunted Academy (JJK)"},
-        {id = "clover", name = "Magic Hills (Clover)"},
-        {id = "jojo", name = "Space Center (JoJo)"},
-        {id = "opm", name = "Alien Spaceship (OPM)"},
-        {id = "7ds", name = "Fabled Kingdom (7DS)"},
-        {id = "sao", name = "Virtual Dungeon (SAO)"},
-        {id = "mha", name = "Ruined City (MHA)"},
-        {id = "dressrosa", name = "Puppet Island (Dressrosa)"},
-        {id = "berserk", name = "Snowy Kingdom (Berserk)"},
-        {id = "overlord", name = "Dungeon Throne (Overlord)"},
-        {id = "fate", name = "Mountain Temple (Fate)"},
-        {id = "amegakure", name = "Rain Village (Amegakure)"},
-        {id = "shibuya", name = "Shibuya District (Shibuya)"}
-    },
-    ["Infinite"] = {
-        {id = "namek_infinite", name = "Planet Greenie [Infinite]"},
-        {id = "aot_infinite", name = "Walled City [Infinite]"},
-        {id = "demonslayer_infinite", name = "Snowy Town [Infinite]"},
-        {id = "naruto_infinite", name = "Sand Village [Infinite]"},
-        {id = "marineford_infinite", name = "Navy Bay [Infinite]"},
-        {id = "tokyoghoul_infinite", name = "Fiend City [Infinite]"},
-        {id = "hueco_infinite", name = "Spirit World [Infinite]"},
-        {id = "hxhant_infinite", name = "Ant Kingdom [Infinite]"},
-        {id = "magnolia_infinite", name = "Magic Town [Infinite]"},
-        {id = "jjk_infinite", name = "Haunted Academy [Infinite]"},
-        {id = "clover_infinite", name = "Magic Hills [Infinite]"},
-        {id = "jojo_infinite", name = "Space Center [Infinite]"},
-        {id = "opm_infinite", name = "Alien Spaceship [Infinite]"},
-        {id = "7ds_infinite", name = "Fabled Kingdom [Infinite]"},
-        {id = "sao_infinite", name = "Virtual Dungeon [Infinite]"},
-        {id = "mha_infinite", name = "Ruined City [Infinite]"},
-        {id = "dressrosa_infinite", name = "Puppet Island [Infinite]"},
-        {id = "berserk_infinite", name = "Snowy Kingdom [Infinite]"},
-        {id = "overlord_infinite", name = "Dungeon Throne [Infinite]"},
-        {id = "fate_infinite", name = "Mountain Temple [Infinite]"},
-        {id = "amegakure_infinite", name = "Rain Village [Infinite]"},
-        {id = "shibuya_infinite", name = "Shibuya District [Infinite]"}
-    },
-    ["Misty Village (CRD)"] = {
-        {id = "swordsmith_day", name = "Misty Village (Day Stage)"},
-        {id = "swordsmith_night", name = "Misty Village (Night Stage)"},
-        {id = "swordsmith_blood_moon", name = "Misty Village (Blood Moon)"},
-        {id = "event_tower_swordsmith", name = "Misty Tower (Event Tower)"}
-    },
-    ["Special Events"] = {
-        {id = "halloween_event", name = "Halloween: Horror Vessel"},
-        {id = "halloween2_event", name = "Halloween 2: Nightmare Hunt"},
-        {id = "summer2_event", name = "Summer Event: Summer Hunt"},
-        {id = "summer2_portal_final", name = "Summer Portal: Explosion Mage"},
-        {id = "christmas_event", name = "Christmas: Holiday Hunt"},
-        {id = "april2_event", name = "April Event: Fool's Hunt"}
-    },
-    ["Raids & Legend"] = {
-        {id = "naruto_raid_1", name = "Raid: Midnight Attack (Naruto)"},
-        {id = "aot_raid_1", name = "Raid: Extinction (AOT)"},
-        {id = "demonslayer_raid_1", name = "Raid: Demonic Invasion"},
-        {id = "fairytail_raid", name = "Raid: Heavenly Invasion"},
-        {id = "west_city_raid", name = "Raid: Cyborg Attack"},
-        {id = "jjk_raid", name = "Raid: Haunted Procession"},
-        {id = "bleach_yamamoto_raid", name = "Raid: The Fire (Yamamoto)"},
-        {id = "tournament_raid_1", name = "Raid: Universal Tournament"},
-        {id = "marineford_sengoku", name = "Raid: The Buddha"},
-        {id = "hxh_feitan", name = "Raid: The Spider"}
-    },
-    ["Towers & Dungeons"] = {
-        {id = "dungeon_default", name = "Dungeon Mode (Auto Enter)"},
-        {id = "infinite_tower", name = "Infinite Tower (Main)"}
-    }
-}
-
-if not RAW_JOINER_DB[Config.JoinMode] then
-    Config.JoinMode = "Story"
-    Config.JoinMapId = "namek"
-    Config.JoinMapName = "Planet Greenie (Namek)"
-end
-
-local function getStageNamesForMode(mode)
-    local out = {}
-    for _, st in ipairs(RAW_JOINER_DB[mode] or {}) do
-        table.insert(out, st.name)
-    end
-    return out
-end
-
-local function getStageIdByName(mode, stageName)
-    for _, st in ipairs(RAW_JOINER_DB[mode] or {}) do
-        if st.name == stageName then return st.id end
-    end
-    local first = (RAW_JOINER_DB[mode] or {})[1]
-    return first and first.id or "namek"
-end
-
 local SecJoiner = TabJoiner:Section({Title = "Stage & Pod Joiner", Opened = true})
 local runJoinStep
 
@@ -662,7 +586,7 @@ SecJoiner:Toggle({
     Callback = function(v)
         Config.AutoJoin = v
         saveConfig()
-        if v and game.PlaceId == 8304191830 then
+        if v and runJoinStep and game.PlaceId == 8304191830 then
             task.spawn(runJoinStep)
         end
     end
@@ -673,15 +597,17 @@ local StageDropdown
 SecJoiner:Dropdown({
     Title = "Mode",
     Values = {"Story", "Infinite", "Misty Village (CRD)", "Special Events", "Raids & Legend", "Towers & Dungeons"},
-    Value = Config.JoinMode,
+    Value = parseDropVal(Config.JoinMode),
     Callback = function(val)
-        Config.JoinMode = val
-        local stages = RAW_JOINER_DB[val]
+        local modeStr = parseDropVal(val)
+        Config.JoinMode = modeStr
+        local stages = RAW_JOINER_DB[modeStr]
         if stages and stages[1] then
             Config.JoinMapId = stages[1].id
             Config.JoinMapName = stages[1].name
-            if StageDropdown and StageDropdown.Refresh then
-                StageDropdown:Refresh(getStageNamesForMode(val), stages[1].name)
+            if StageDropdown then
+                StageDropdown:Refresh(getStageNamesForMode(modeStr))
+                StageDropdown:Select(stages[1].name)
             end
         end
         saveConfig()
@@ -691,10 +617,11 @@ SecJoiner:Dropdown({
 StageDropdown = SecJoiner:Dropdown({
     Title = "Stage / Event",
     Values = getStageNamesForMode(Config.JoinMode),
-    Value = Config.JoinMapName,
+    Value = parseDropVal(Config.JoinMapName),
     Callback = function(val)
-        Config.JoinMapName = val
-        Config.JoinMapId = getStageIdByName(Config.JoinMode, val)
+        local stageStr = parseDropVal(val)
+        Config.JoinMapName = stageStr
+        Config.JoinMapId = getStageIdByName(Config.JoinMode, stageStr)
         saveConfig()
     end
 })
@@ -702,9 +629,9 @@ StageDropdown = SecJoiner:Dropdown({
 SecJoiner:Dropdown({
     Title = "Act (Story Only)",
     Values = {"Act 1", "Act 2", "Act 3", "Act 4", "Act 5", "Act 6"},
-    Value = Config.JoinAct,
+    Value = parseDropVal(Config.JoinAct),
     Callback = function(val)
-        Config.JoinAct = val
+        Config.JoinAct = parseDropVal(val)
         saveConfig()
     end
 })
@@ -712,9 +639,9 @@ SecJoiner:Dropdown({
 SecJoiner:Dropdown({
     Title = "Difficulty (Story Only)",
     Values = {"Normal", "Hard"},
-    Value = Config.JoinDifficulty,
+    Value = parseDropVal(Config.JoinDifficulty),
     Callback = function(val)
-        Config.JoinDifficulty = val
+        Config.JoinDifficulty = parseDropVal(val)
         saveConfig()
     end
 })
@@ -781,9 +708,9 @@ SecArena:Button({
 SecArena:Dropdown({
     Title = "Arena Mode",
     Values = {"Floor Climb", "Survival"},
-    Value = Config.ArenaMode,
+    Value = parseDropVal(Config.ArenaMode),
     Callback = function(val)
-        Config.ArenaMode = val
+        Config.ArenaMode = parseDropVal(val)
         saveConfig()
     end
 })
@@ -802,11 +729,12 @@ SecArena:Toggle({
 SecArena:Dropdown({
     Title = "Auto Use Hordes",
     Values = {"On", "Off", "Ask"},
-    Value = Config.AutoUseHordes,
+    Value = parseDropVal(Config.AutoUseHordes),
     Callback = function(val)
-        Config.AutoUseHordes = val
+        local modeStr = parseDropVal(val)
+        Config.AutoUseHordes = modeStr
         saveConfig()
-        notify("Auto Use Hordes", "Mode set to: " .. val, "flame", 2.5)
+        notify("Auto Use Hordes", "Mode set to: " .. modeStr, "flame", 2.5)
     end
 })
 
@@ -815,9 +743,11 @@ SecArena:Button({
     Desc = "Claims Heaven's Stadium floor & survival rewards",
     Icon = "award",
     Callback = function()
-        safeInvoke("claim_arena_boosts")
-        safeInvoke("claim_arena_survival_rewards")
-        notify("Heaven's Stadium", "Claimed Arena Boosts & Rewards!", "check-circle", 3)
+        task.spawn(function()
+            safeInvoke("claim_arena_boosts")
+            safeInvoke("claim_arena_survival_rewards")
+            notify("Heaven's Stadium", "Claimed Arena Boosts & Rewards!", "check-circle", 3)
+        end)
     end
 })
 
@@ -825,7 +755,11 @@ SecArena:Button({
 -- 8. ВКЛАДКА GAME
 -- ==========================================
 dbg("section 8: Game tab")
+
+
+ 
 local SecGame = TabGame:Section({Title = "Match Automation & Optimization", Opened = true})
+
 
 SecGame:Toggle({
     Title = "Auto Vote Start",
@@ -945,8 +879,19 @@ MacroDropdown = SecMacro:Dropdown({
 
 local MacroStatusPara = SecMacro:Paragraph({
     Title = "Macro Activity Log",
-    Content = "Ready (Money-based execution)."
+    Desc = "Ready (Money-based execution)."
 })
+
+local function setMacroStatus(text)
+    pcall(function()
+        if MacroStatusPara.SetDesc then
+            MacroStatusPara:SetDesc(text)
+        elseif MacroStatusPara.SetContent then
+            MacroStatusPara:SetContent(text)
+        end
+    end)
+end
+
 
 MacroState.OnStepLogged = function(idx, rName, cost)
     pcall(function()
@@ -1301,20 +1246,25 @@ SecSettings:Button({
 -- 12. ФОНОВЫЕ ЦИКЛЫ (SUMMON, JOINER, HORDES, VOTE, ENDGAME)
 -- ==========================================
 dbg("section 12: background loops")
-ServerEvents["units_hatched_through_banner"].OnClientEvent:Connect(function(list)
-    if CURRENT_SESSION ~= getgenv().AA_Hub_Session or type(list) ~= "table" then return end
-    for _, u in ipairs(list) do
-        if type(u) == "table" then
-            local name = tostring(u.unit_id or u.name or u.id or "Unit")
-            local shiny = (u.shiny == true or u.is_shiny == true)
-            local statsStr = ""
-            if type(u.stats) == "table" then
-                local sp = {}
-                for k, v in pairs(u.stats) do table.insert(sp, tostring(k):upper() .. ":" .. tostring(v)) end
-                if #sp > 0 then statsStr = " | " .. table.concat(sp, " ") end
+task.spawn(function()
+    local hatchEv = ServerEvents:WaitForChild("units_hatched_through_banner", 15)
+    if hatchEv then
+        hatchEv.OnClientEvent:Connect(function(list)
+            if CURRENT_SESSION ~= getgenv().AA_Hub_Session or type(list) ~= "table" then return end
+            for _, u in ipairs(list) do
+                if type(u) == "table" then
+                    local name = tostring(u.unit_id or u.name or u.id or "Unit")
+                    local shiny = (u.shiny == true or u.is_shiny == true)
+                    local statsStr = ""
+                    if type(u.stats) == "table" then
+                        local sp = {}
+                        for k, v in pairs(u.stats) do table.insert(sp, tostring(k):upper() .. ":" .. tostring(v)) end
+                        if #sp > 0 then statsStr = " | " .. table.concat(sp, " ") end
+                    end
+                    notify(shiny and "Summoned [SHINY]" or "Summoned Unit", name .. statsStr, "sparkles", 4)
+                end
             end
-            notify(shiny and "Summoned [SHINY]" or "Summoned Unit", name .. statsStr, "sparkles", 4)
-        end
+        end)
     end
 end)
 
@@ -1639,41 +1589,52 @@ task.spawn(function()
     end
 end)
 
-ServerEvents["game_finished"].OnClientEvent:Connect(function(resultData)
-    if CURRENT_SESSION ~= getgenv().AA_Hub_Session then return end
+task.spawn(function()
+    local finishEv = ServerEvents:WaitForChild("game_finished", 15)
+    if not finishEv then return end
 
-    -- авто-стоп записи макроса по результату матча (до replay/leave!)
-    if MacroState.IsRecording then
-        local isWin = type(resultData) == "table" and resultData.victory == true
-        stopRecording(isWin and "victory" or "defeat")
-    end
+    finishEv.OnClientEvent:Connect(function(resultData)
+        if CURRENT_SESSION ~= getgenv().AA_Hub_Session then return end
 
-    task.wait(1.2)
-    if Config.SendMatchResults then
-        sendMatchWebhook(resultData)
-    end
-    task.wait(0.6)
-    if Config.AutoReplay then
-        notify("Match Finished", "Auto Replay triggered", "rotate-ccw", 3)
-        pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("replay") end)
-        task.wait(0.4)
-        pcall(function() Endpoints["request_auto_restart"]:InvokeServer() end)
-        for _, obj in ipairs(PlayerGui:GetDescendants()) do
-            if obj:IsA("TextButton") and obj.Visible and obj.Text:lower():find("replay") then
-                triggerButton(obj)
+        -- авто-стоп записи или воспроизведения макроса по результату матча
+        if MacroState.IsRecording then
+            local isWin = type(resultData) == "table" and resultData.victory == true
+            stopRecording(isWin and "victory" or "defeat")
+        end
+        if MacroState.IsPlaying then
+            MacroState.IsPlaying = false
+            pcall(function()
+                if PlayToggle and PlayToggle.Set then PlayToggle:Set(false) end
+            end)
+        end
+
+        task.wait(1.2)
+        if Config.SendMatchResults then
+            sendMatchWebhook(resultData)
+        end
+        task.wait(0.6)
+        if Config.AutoReplay then
+            notify("Match Finished", "Auto Replay triggered", "rotate-ccw", 3)
+            pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("replay") end)
+            task.wait(0.4)
+            pcall(function() Endpoints["request_auto_restart"]:InvokeServer() end)
+            for _, obj in ipairs(PlayerGui:GetDescendants()) do
+                if obj:IsA("TextButton") and obj.Visible and obj.Text:lower():find("replay") then
+                    triggerButton(obj)
+                end
+            end
+        elseif Config.AutoLeave then
+            notify("Match Finished", "Returning to Lobby...", "log-out", 3)
+            pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("leave") end)
+            task.wait(0.4)
+            pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
+            for _, obj in ipairs(PlayerGui:GetDescendants()) do
+                if obj:IsA("TextButton") and obj.Visible and (obj.Text:lower():find("return") or obj.Text:lower():find("leave")) then
+                    triggerButton(obj)
+                end
             end
         end
-    elseif Config.AutoLeave then
-        notify("Match Finished", "Returning to Lobby...", "log-out", 3)
-        pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("leave") end)
-        task.wait(0.4)
-        pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
-        for _, obj in ipairs(PlayerGui:GetDescendants()) do
-            if obj:IsA("TextButton") and obj.Visible and (obj.Text:lower():find("return") or obj.Text:lower():find("leave")) then
-                triggerButton(obj)
-            end
-        end
-    end
+    end)
 end)
 
 LocalPlayer.OnTeleport:Connect(function()

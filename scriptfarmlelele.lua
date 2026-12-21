@@ -961,10 +961,15 @@ SecMacro:Input({
             saveMacro(clean, {})
             Config.SelectedMacro = clean
             saveConfig()
-            if MacroDropdown and MacroDropdown.Refresh then
-                MacroDropdown:Refresh(getMacros(), clean)
+            if MacroDropdown then
+                if MacroDropdown.Refresh then
+                    MacroDropdown:Refresh(getMacros())
+                end
+                if MacroDropdown.Select then
+                    MacroDropdown:Select(clean)
+                end
             end
-            notify("Macro Created", "Saved '" .. clean .. ".json'", "check-circle", 3)
+            notify("Macro Created", "Saved '" .. clean .. ".json'", "sparkles", 3)
         end
     end
 })
@@ -975,9 +980,10 @@ if #initialMacroList == 0 then initialMacroList = {"None"} end
 MacroDropdown = SecMacro:Dropdown({
     Title = "Select Macro",
     Values = initialMacroList,
-    Value = (Config.SelectedMacro ~= "" and Config.SelectedMacro) or initialMacroList[1],
+    Value = (Config.SelectedMacro ~= "" and parseDropVal(Config.SelectedMacro)) or initialMacroList[1],
     Callback = function(val)
-        Config.SelectedMacro = (val == "None") and "" or val
+        local macroStr = parseDropVal(val)
+        Config.SelectedMacro = (macroStr == "None") and "" or macroStr
         saveConfig()
     end
 })
@@ -989,19 +995,14 @@ local MacroStatusPara = SecMacro:Paragraph({
 
 local function setMacroStatus(text)
     pcall(function()
-        if MacroStatusPara.SetDesc then
+        if MacroStatusPara and MacroStatusPara.SetDesc then
             MacroStatusPara:SetDesc(text)
-        elseif MacroStatusPara.SetContent then
-            MacroStatusPara:SetContent(text)
         end
     end)
 end
 
-
 MacroState.OnStepLogged = function(idx, rName, cost)
-    pcall(function()
-        MacroStatusPara:SetDesc(string.format("[REC #%d] %s (Cost: %d¥)", idx, rName, cost))
-    end)
+    setMacroStatus(string.format("[REC #%d] %s (Cost: %d¥)", idx, rName, cost))
 end
 
 -- NEW: единая остановка записи (ручная, по концу матча или по телепорту)
@@ -1013,22 +1014,23 @@ local function stopRecording(reason)
     end
     local msg = string.format("Saved %d steps (%s) -> %s",
         #MacroState.RecordedSteps, tostring(reason or "manual"), tostring(Config.SelectedMacro))
-    pcall(function() MacroStatusPara:SetDesc(msg) end)
-    notify("Macro Saved", msg, "check-circle", 3)
+    setMacroStatus(msg)
+    notify("Macro Saved", msg, "sparkles", 3)
     return true
 end
 
 local RecordToggle
+local PlayToggle
 
 RecordToggle = SecMacro:Toggle({
     Title = "Record Macro",
     Desc = "Records unit placements, upgrades & Yen cost",
-    Icon = "circle-dot",
+    Icon = "sparkles",
     Value = false,
     Callback = function(v)
         if v then
             if Config.SelectedMacro == "" or Config.SelectedMacro == "None" then
-                notify("Macro", "Create or select a macro first!", "alert-circle", 3)
+                notify("Macro", "Create or select a macro first!", "triangle-alert", 3)
                 pcall(function()
                     if RecordToggle and RecordToggle.Set then RecordToggle:Set(false) end
                 end)
@@ -1036,27 +1038,33 @@ RecordToggle = SecMacro:Toggle({
             end
             MacroState.RecordedSteps = {}
             MacroState.IsRecording = true
-            MacroStatusPara:SetDesc("Recording -> " .. Config.SelectedMacro)
+            setMacroStatus("Recording -> " .. tostring(Config.SelectedMacro))
         else
             stopRecording("manual")
         end
     end
 })
 
-SecMacro:Toggle({
+PlayToggle = SecMacro:Toggle({
     Title = "Play Macro (Money-Based)",
     Desc = "Waits for required Yen before executing each step",
-    Icon = "play-circle",
+    Icon = "play",
     Value = false,
     Callback = function(v)
         if v then
             if Config.SelectedMacro == "" or Config.SelectedMacro == "None" then
-                notify("Macro", "Select a macro first!", "alert-circle", 3)
+                notify("Macro", "Select a macro first!", "triangle-alert", 3)
+                pcall(function()
+                    if PlayToggle and PlayToggle.Set then PlayToggle:Set(false) end
+                end)
                 return
             end
             local steps = loadMacro(Config.SelectedMacro)
             if #steps == 0 then
-                notify("Macro", "Selected macro is empty!", "alert-circle", 3)
+                notify("Macro", "Selected macro is empty!", "triangle-alert", 3)
+                pcall(function()
+                    if PlayToggle and PlayToggle.Set then PlayToggle:Set(false) end
+                end)
                 return
             end
             MacroState.IsPlaying = true
@@ -1065,17 +1073,13 @@ SecMacro:Toggle({
                     if not MacroState.IsPlaying or CURRENT_SESSION ~= getgenv().AA_Hub_Session then break end
                     local reqCost = tonumber(st.cost) or 0
                     if reqCost > 0 then
-                        pcall(function()
-                            MacroStatusPara:SetDesc(string.format("[Step %d/%d] Waiting for %d¥ -> %s", i, #steps, reqCost, st.remote))
-                        end)
+                        setMacroStatus(string.format("[Step %d/%d] Waiting for %d¥ -> %s", i, #steps, reqCost, st.remote))
                         while MacroState.IsPlaying and CURRENT_SESSION == getgenv().AA_Hub_Session and getCurrentYen() < reqCost do
                             task.wait(0.25)
                         end
                     end
                     if not MacroState.IsPlaying or CURRENT_SESSION ~= getgenv().AA_Hub_Session then break end
-                    pcall(function()
-                        MacroStatusPara:SetDesc(string.format("[EXEC %d/%d] %s", i, #steps, st.remote))
-                    end)
+                    setMacroStatus(string.format("[EXEC %d/%d] %s", i, #steps, st.remote))
                     local rem = Endpoints:FindFirstChild(st.remote)
                     if rem then
                         local realArgs = deserializeVal(st.args)
@@ -1084,16 +1088,18 @@ SecMacro:Toggle({
                     task.wait(0.35)
                 end
                 MacroState.IsPlaying = false
+                setMacroStatus("Finished all macro steps.")
                 pcall(function()
-                    MacroStatusPara:SetDesc("Finished all macro steps.")
+                    if PlayToggle and PlayToggle.Set then PlayToggle:Set(false) end
                 end)
             end)
         else
             MacroState.IsPlaying = false
-            MacroStatusPara:SetDesc("Playback stopped.")
+            setMacroStatus("Playback stopped.")
         end
     end
 })
+
 
 -- ==========================================
 -- 10. ВКЛАДКА WEBHOOK (СКРИНШОТ ЭКРАНА + КАСТОМНЫЕ ЭМОДЗИ)

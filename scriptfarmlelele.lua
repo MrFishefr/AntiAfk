@@ -117,13 +117,19 @@ local Config = {
     AutoUseHordes = "Ask",
     AutoVoteStart = false,
     AutoReplay = false,
+    AutoNext = false,
+    AutoNextFloor = false,
     AutoLeave = false,
+    InArenaRun = false,
     Render3D = true,
     AutoExecEnabled = true,
     SelectedMacro = "",
     WebhookURL = "",
     SendMatchResults = false,
     SendMatchScreenshot = true,
+    WebhookWins = 0,
+    WebhookLosses = 0,
+    WebhookGames = 0,
     MaxZoom = 128,
     AntiAFK = false,
     HideName = false
@@ -918,7 +924,13 @@ local function startArenaMode()
     task.wait(0.5)
     local ok2, res2 = safeInvoke("request_start_game", "_lobbytemplateportal1")
     dbg("request_start_game -> " .. tostring(ok2) .. " / " .. tostring(res2))
-    return ok2 and res2 ~= false
+    if ok2 and res2 ~= false then
+        Config.InArenaRun = true
+        getgenv().AA_InArenaRun = true
+        saveConfig()
+        return true
+    end
+    return false
 end
 
 -- Переход из мейн-лобби в job Heaven's Stadium (сервер телепортирует в новый job).
@@ -1004,6 +1016,17 @@ SecArena:Toggle({
     end
 })
 
+SecArena:Toggle({
+    Title = "Auto Next Floor",
+    Desc = "After match end votes 'replay' -> game starts next Floor Climb floor in the same match (defeat = retry)",
+    Icon = "chevrons-up",
+    Value = Config.AutoNextFloor,
+    Callback = function(v)
+        Config.AutoNextFloor = v
+        saveConfig()
+    end
+})
+
 SecArena:Dropdown({
     Title = "Auto Use Hordes",
     Values = {"On", "Off", "Ask"},
@@ -1053,6 +1076,14 @@ SecGame:Toggle({
     Icon = "rotate-ccw",
     Value = Config.AutoReplay,
     Callback = function(v) Config.AutoReplay = v; saveConfig() end
+})
+
+SecGame:Toggle({
+    Title = "Auto Next",
+    Desc = "After victory votes 'next_story' -> next act/stage in the same match",
+    Icon = "skip-forward",
+    Value = Config.AutoNext,
+    Callback = function(v) Config.AutoNext = v; saveConfig() end
 })
 
 SecGame:Toggle({
@@ -1295,16 +1326,216 @@ local function captureMatchScreenshot()
     return nil
 end
 
-local function sendMatchWebhook(resultData)
+local function fmtInt(n)
+    n = tonumber(n) or 0
+    local s = tostring(math.floor(n + 0.5))
+    local k
+    repeat
+        s, k = s:gsub("^(-?%d+)(%d%d%d)", "%1,%2")
+    until k == 0
+    return s
+end
+
+local function isUnder(obj, ancestor)
+    local cur = obj
+    while cur do
+        if cur == ancestor then return true end
+        cur = cur.Parent
+    end
+    return false
+end
+
+local function parseLevelText(txt)
+    if type(txt) ~= "string" or txt == "" then return nil end
+    local s = txt:lower()
+    local n = s:match("lv%.?%s*(%d+)") or s:match("lvl%.?%s*(%d+)") or s:match("level%s*[:%.]?%s*(%d+)")
+    if n then return tonumber(n) end
+    local only = s:match("^%s*(%d+)%s*$")
+    if only then return tonumber(only) end
+    return nil
+end
+
+-- Уровень игрока: в _stats его нет (base_level — это уровень базы, rebirth_level — ребёрсы),
+-- поэтому ищем в оверхед-GUI над головой (BillboardGui на персонаже / в PlayerGui с Adornee на персонаже)
+-- и в атрибутах/ValueBase персонажа. Вызывать можно даже если BillboardGui.Enabled = false.
+local function scanOverheadLevel()
+    local char = LocalPlayer.Character
+    if char then
+        for _, attr in ipairs({"Level", "level", "PlayerLevel", "player_level", "Lvl", "lvl"}) do
+            local v = char:GetAttribute(attr)
+            if type(v) == "number" and v > 0 then return v, "char attr " .. attr end
+        end
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("ValueBase") then
+                local nm = d.Name:lower()
+                if nm == "level" or nm == "player_level" or nm == "lvl" then
+                    local v = tonumber(d.Value)
+                    if v and v > 0 then return v, "char value " .. d.Name end
+                end
+            end
+        end
+    end
+
+    local candidates, seen = {}, {}
+    local function addGui(bg, tag)
+        if bg and bg:IsA("BillboardGui") and not seen[bg] then
+            seen[bg] = true
+            local adornee = bg.Adornee
+            if tag == "PlayerGui" then
+                if char and adornee and isUnder(adornee, char) then
+                    table.insert(candidates, bg)
+                end
+            elseif tag == "char" or isUnder(bg, char) then
+                table.insert(candidates, bg)
+            end
+        end
+    end
+    if char then
+        for _, d in ipairs(char:GetDescendants()) do addGui(d, "char") end
+    end
+    for _, d in ipairs(PlayerGui:GetDescendants()) do
+        if d:IsA("BillboardGui") then addGui(d, "PlayerGui") end
+    end
+
+    local fallbackNum = nil
+    for _, bg in ipairs(candidates) do
+        for k, v in pairs(bg:GetAttributes()) do
+            local kl = tostring(k):lower()
+            if type(v) == "number" and v > 0 and (kl:find("level") or kl == "lvl") then
+                return v, "billboard attr " .. tostring(k)
+            end
+        end
+        for _, d in ipairs(bg:GetDescendants()) do
+            if d:IsA("ValueBase") then
+                local nm = d.Name:lower()
+                if nm == "level" or nm == "player_level" or nm == "lvl" then
+                    local v = tonumber(d.Value)
+                    if v and v > 0 then return v, "billboard value " .. d.Name end
+                end
+            elseif d:IsA("TextLabel") or d:IsA("TextButton") then
+                local t = tostring(d.Text or "")
+                local s = t:lower()
+                if s:find("lv%.?%s*%d") or s:find("lvl") or s:find("level") then
+                    local n = parseLevelText(t)
+                    if n then return n, "billboard text '" .. t .. "'" end
+                elseif not fallbackNum then
+                    local only = s:match("^%s*(%d+)%s*$")
+                    if only and #only <= 4 then fallbackNum = tonumber(only) end
+                end
+            end
+        end
+    end
+    if fallbackNum then return fallbackNum, "billboard numeric label" end
+    return nil
+end
+
+local function dumpBillboardsForDebug()
+    if not DEBUG then return end
+    local char = LocalPlayer.Character
+    local count = 0
+    local function dump(root, tag)
+        if not root then return end
+        for _, d in ipairs(root:GetDescendants()) do
+            if d:IsA("BillboardGui") then
+                count = count + 1
+                dbg("[level-scan] " .. tag .. " BillboardGui: " .. d:GetFullName() .. " enabled=" .. tostring(d.Enabled))
+                for _, sub in ipairs(d:GetDescendants()) do
+                    if sub:IsA("TextLabel") or sub:IsA("TextButton") then
+                        dbg("[level-scan]   text: " .. tostring(sub.Name) .. " = '" .. tostring(sub.Text) .. "'")
+                    elseif sub:IsA("ValueBase") then
+                        dbg("[level-scan]   value: " .. tostring(sub.Name) .. " = " .. tostring(sub.Value))
+                    end
+                end
+            end
+        end
+    end
+    dump(char, "char")
+    dump(PlayerGui, "PlayerGui")
+    if count == 0 then dbg("[level-scan] no BillboardGui found") end
+end
+
+local function getPlayerLevelInfo()
+    local st = LocalPlayer:FindFirstChild("_stats")
+    local level, xp, rebirth = nil, nil, nil
+    if st then
+        local xpVal = st:FindFirstChild("player_xp")
+        if xpVal then xp = tonumber(xpVal.Value) end
+        local rbVal = st:FindFirstChild("rebirth_level")
+        if rbVal then rebirth = tonumber(rbVal.Value) end
+        for _, nm in ipairs({"player_level", "level", "lvl", "account_level", "player_lvl", "Level"}) do
+            local v = st:FindFirstChild(nm)
+            if v and tonumber(v.Value) then level = tonumber(v.Value) break end
+        end
+    end
+    if not level then
+        level = getgenv().AA_PlayerLevel
+    end
+    if not level then
+        for _, attr in ipairs({"level", "Level", "player_level", "PlayerLevel", "lvl"}) do
+            local v = LocalPlayer:GetAttribute(attr)
+            if type(v) == "number" and v > 0 then level = v break end
+        end
+    end
+    if not level then
+        local ok, ov, src = pcall(scanOverheadLevel)
+        if ok and ov then
+            level = tonumber(ov)
+            dbg("player level detected from " .. tostring(src) .. ": " .. tostring(level))
+        end
+    end
+    if level then
+        getgenv().AA_PlayerLevel = tonumber(level)
+    end
+    return level, xp, rebirth
+end
+
+-- Кэшируем уровень с оверхед-GUI сразу при загрузке (пока бустер FPS / Hide Name его не отключили)
+task.spawn(function()
+    task.wait(1)
+    pcall(function()
+        local lvl, src = scanOverheadLevel()
+        if lvl then
+            getgenv().AA_PlayerLevel = tonumber(lvl)
+            dbg("overhead player level: " .. tostring(lvl) .. " (" .. tostring(src) .. ")")
+        end
+    end)
+    if DEBUG then
+        task.wait(1)
+        pcall(dumpBillboardsForDebug)
+    end
+end)
+
+local function sendMatchWebhook(resultData, isTest)
     if not Config.WebhookURL or Config.WebhookURL == "" then return end
 
+    local isWin = type(resultData) == "table" and (resultData.victory == true or (type(resultData.stats) == "table" and resultData.stats.victory == true))
+
+    -- Винрейт считается только по реальным матчам, отправленным в вебхук
+    if not isTest then
+        Config.WebhookGames = (tonumber(Config.WebhookGames) or 0) + 1
+        if isWin then
+            Config.WebhookWins = (tonumber(Config.WebhookWins) or 0) + 1
+        else
+            Config.WebhookLosses = (tonumber(Config.WebhookLosses) or 0) + 1
+        end
+        saveConfig()
+    end
+    local totalGames = tonumber(Config.WebhookGames) or 0
+    local wins = tonumber(Config.WebhookWins) or 0
+    local losses = tonumber(Config.WebhookLosses) or 0
+    local winrate = (totalGames > 0) and (wins / totalGames * 100) or 0
+
     local st = LocalPlayer:FindFirstChild("_stats")
-    local gems     = st and st:FindFirstChild("gem_amount") and tostring(st["gem_amount"].Value) or "0"
-    local gold     = st and st:FindFirstChild("gold_amount") and tostring(st["gold_amount"].Value) or "0"
-    local candies  = st and st:FindFirstChild("_resourceHalloweenCandies") and tostring(st["_resourceHalloweenCandies"].Value) or "0"
-    local pearls   = st and st:FindFirstChild("_resourceSummerPearls") and tostring(st["_resourceSummerPearls"].Value) or "0"
-    local trophies = st and st:FindFirstChild("trophies") and tostring(st["trophies"].Value) or "0"
-    local dmg      = st and st:FindFirstChild("damage_dealt") and tostring(st["damage_dealt"].Value) or "0"
+    local function statVal(name)
+        local v = st and st:FindFirstChild(name)
+        return v and v.Value or nil
+    end
+    local gems     = fmtInt(statVal("gem_amount"))
+    local gold     = fmtInt(statVal("gold_amount"))
+    local candies  = fmtInt(statVal("_resourceHalloweenCandies"))
+    local pearls   = fmtInt(statVal("_resourceSummerPearls"))
+    local legacy   = fmtInt(statVal("_resourceGemsLegacy"))
+    local trophies = fmtInt(statVal("trophies"))
 
     local E = {
         USER    = "<:user_badge:1320000000000000001>",
@@ -1320,6 +1551,7 @@ local function sendMatchWebhook(resultData)
         UNIT    = "<:star_unit:1320000000000000011>"
     }
 
+    -- Экипированные юниты
     local unitsLines = {}
     local spawnGui = PlayerGui:FindFirstChild("spawn_units")
     local uFolder = spawnGui and spawnGui:FindFirstChild("Lives") and spawnGui["Lives"]:FindFirstChild("Frame") and spawnGui["Lives"]["Frame"]:FindFirstChild("Units")
@@ -1333,31 +1565,105 @@ local function sendMatchWebhook(resultData)
     end
     local unitsText = (#unitsLines > 0) and table.concat(unitsLines, "\n") or E.UNIT .. " No equipped units data"
 
-    local isWin = type(resultData) == "table" and resultData.victory == true
-    local waveStr = (type(resultData) == "table" and tostring(resultData.wave or "?")) or "?"
+    -- Данные матча
+    local stats = (type(resultData) == "table" and type(resultData.stats) == "table") and resultData.stats or {}
+    local arenaStats = (type(resultData) == "table" and type(resultData.arena_stats) == "table") and resultData.arena_stats or nil
+    local modeTitle = (type(resultData) == "table" and (resultData.title or resultData.name or resultData.level_name)) or "Unknown"
+    local wavesDone = stats.waves_completed or (type(resultData) == "table" and resultData.wave)
+    local numWaves = stats.num_waves
+    local waveStr = (wavesDone and numWaves) and (tostring(wavesDone) .. " / " .. tostring(numWaves)) or tostring(wavesDone or "?")
+    local timeTaken = tonumber(stats.time_taken)
+    local timeStr = timeTaken and string.format("%02d:%02d", math.floor(timeTaken / 60), math.floor(timeTaken % 60)) or "?"
+    local dmgVal = tonumber(stats.damage_dealt) or tonumber(statVal("damage_dealt")) or 0
+    local killsVal = tonumber(stats.kills) or tonumber(statVal("kills")) or 0
+    local floorLine = ""
+    if arenaStats then
+        local ff = tonumber(arenaStats.floor_from) or tonumber(arenaStats.match_floor)
+        local fn = tonumber(arenaStats.floor)
+        if ff then
+            floorLine = "\nFloor: " .. tostring(ff) .. ((isWin and fn) and (" -> " .. tostring(fn)) or "")
+        end
+    end
+
+    -- Награды за матч (валюта / предметы)
+    local rewardLines = {}
+    local rr = (type(resultData) == "table" and type(resultData.resource_reward) == "table") and resultData.resource_reward or {}
+    local currencyNames = { GemsLegacy = "Legacy Gems", HalloweenCandies = "Candies", SummerPearls = "Pearls" }
+    for k, v in pairs(rr) do
+        local amt = tonumber(v) or 0
+        if amt > 0 then
+            table.insert(rewardLines, "• " .. (currencyNames[k] or tostring(k)) .. ": +" .. fmtInt(amt))
+        end
+    end
+    local gemReward = tonumber(type(resultData) == "table" and resultData.gem_reward) or 0
+    if gemReward > 0 then table.insert(rewardLines, "• Gems: +" .. fmtInt(gemReward)) end
+    local goldReward = tonumber(type(resultData) == "table" and resultData.gold_reward) or 0
+    if goldReward > 0 then table.insert(rewardLines, "• Gold: +" .. fmtInt(goldReward)) end
+    local xpReward = tonumber(type(resultData) == "table" and resultData.xp_reward) or 0
+    if xpReward > 0 then table.insert(rewardLines, "• XP: +" .. fmtInt(xpReward)) end
+
+    local itemParts = {}
+    if type(resultData) == "table" and type(resultData.new_items) == "table" then
+        for _, it in ipairs(resultData.new_items) do
+            if type(it) == "table" and it.item_id then
+                table.insert(itemParts, tostring(it.item_id) .. " x" .. tostring(it.amount or 1))
+            end
+        end
+    end
+    local unitParts = {}
+    if type(resultData) == "table" and type(resultData.new_units) == "table" then
+        for _, un in ipairs(resultData.new_units) do
+            if type(un) == "table" then
+                table.insert(unitParts, tostring(un.unit_id or un.name or un.id or "unit") .. (un.shiny and " (shiny)" or ""))
+            elseif type(un) == "string" then
+                table.insert(unitParts, un)
+            end
+        end
+    end
+
+    local rewardText = (#rewardLines > 0) and table.concat(rewardLines, "\n") or "No currency rewards"
+    if #itemParts > 0 then rewardText = rewardText .. "\nItems: " .. table.concat(itemParts, ", ") end
+    if #unitParts > 0 then rewardText = rewardText .. "\nUnits: " .. table.concat(unitParts, ", ") end
+    if #rewardText > 1000 then rewardText = rewardText:sub(1, 1000) .. "..." end
+
+    -- Игрок: имя, уровень, XP, винрейт
+    local lvl, xp, rebirth = getPlayerLevelInfo()
+    local lvlStr = lvl and fmtInt(lvl) or "n/a"
+    local playerText = E.USER .. " " .. LocalPlayer.Name .. " (@" .. LocalPlayer.DisplayName .. ")\n"
+        .. "Level: " .. lvlStr
+        .. ((rebirth and rebirth > 0) and (" | Rebirth: " .. fmtInt(rebirth)) or "") .. "\n"
+        .. "XP: " .. (xp and fmtInt(xp) or "?") .. "\n"
+        .. "Winrate: " .. string.format("%.1f%%", winrate) .. " (" .. tostring(wins) .. "W / " .. tostring(losses) .. "L / " .. tostring(totalGames) .. " games)\n"
+        .. "Balance: " .. E.GEMS .. " " .. gems .. " | " .. E.GOLD .. " " .. gold .. " | " .. E.TROPHY .. " " .. trophies
+        .. "\n" .. E.CANDY .. " " .. candies .. " | " .. E.PEARL .. " " .. pearls .. " | Legacy: " .. legacy
+
     local resText = (isWin and (E.WIN .. " VICTORY") or (E.LOSE .. " DEFEAT"))
-        .. "\n" .. E.WAVE .. " Wave: " .. waveStr
-        .. "\n" .. E.DMG .. " Total DMG: " .. dmg
+        .. "\nMode: " .. tostring(modeTitle) .. floorLine
+        .. "\n" .. E.WAVE .. " Waves: " .. waveStr
+        .. "\nTime: " .. timeStr
+        .. "\n" .. E.DMG .. " Damage dealt: " .. fmtInt(dmgVal)
+        .. "\nKills: " .. fmtInt(killsVal)
 
     local imgBytes = Config.SendMatchScreenshot and captureMatchScreenshot() or nil
 
     local embedObj = {
         title = "Anime Adventures • Match Summary",
-        description = E.USER .. " Player: " .. LocalPlayer.Name,
+        description = (isWin and "🏆 Victory" or "💀 Defeat") .. " | " .. tostring(modeTitle) .. " | " .. LocalPlayer.Name,
         color = isWin and 3718904 or 15548997,
         fields = {
             {
-                name = "Player Currency & Stats",
-                value = E.GEMS .. " Gems: " .. gems .. "\n"
-                    .. E.GOLD .. " Gold: " .. gold .. "\n"
-                    .. E.TROPHY .. " Trophies: " .. trophies .. "\n"
-                    .. E.CANDY .. " Candies: " .. candies .. "\n"
-                    .. E.PEARL .. " Pearls: " .. pearls,
+                name = "Match Result",
+                value = resText,
                 inline = true
             },
             {
-                name = "Match Result",
-                value = resText,
+                name = "Rewards (this match)",
+                value = rewardText,
+                inline = true
+            },
+            {
+                name = "Player",
+                value = playerText,
                 inline = true
             },
             {
@@ -1366,7 +1672,7 @@ local function sendMatchWebhook(resultData)
                 inline = false
             }
         },
-        footer = {text = "Chasi's Macro • " .. os.date("%H:%M:%S")}
+        footer = {text = "Chasi's Macro • " .. os.date("%H:%M:%S") .. " • Winrate " .. string.format("%.1f%%", winrate)}
     }
     if imgBytes then
         embedObj.image = {url = "attachment://match.png"}
@@ -1454,7 +1760,7 @@ SecWebhook:Button({
             notify("Webhook", "Enter Discord Webhook URL first!", "triangle-alert", 3)
             return
         end
-        sendMatchWebhook({victory = true, wave = 50})
+        sendMatchWebhook({victory = true, wave = 50, title = "TEST"}, true)
         notify("Webhook", "Test embed + screenshot sent!", "sparkles", 3)
     end
 })
@@ -1669,6 +1975,12 @@ runJoinStep = function()
     joinInProgress = true
     lastJoinAttempt = tick()
 
+    if Config.InArenaRun or getgenv().AA_InArenaRun then
+        Config.InArenaRun = false
+        getgenv().AA_InArenaRun = false
+        saveConfig()
+    end
+
     local mode = Config.JoinMode
     local targetLevelId = Config.JoinMapId
     local isStory = (mode == "Story")
@@ -1735,6 +2047,7 @@ task.spawn(function()
             end
             local arenaLoc = getArenaLocation()
             local arenaWanted = Config.AutoArenaJoin or getgenv().AA_PendingArenaStart or Config.PendingArenaStart
+            if arenaLoc == "arena" and Config.AutoNextFloor then arenaWanted = true end
             if arenaWanted and arenaLoc and (tick() - lastArenaAttempt >= 7) then
                 if arenaLoc == "arena" then
                     lastArenaAttempt = tick()
@@ -1898,7 +2211,71 @@ task.spawn(function()
             sendMatchWebhook(resultData)
         end
         task.wait(0.6)
-        if Config.AutoReplay then
+        local isWin = type(resultData) == "table" and resultData.victory == true
+        local arenaStats = type(resultData) == "table" and resultData.arena_stats or nil
+        local titleStr = (type(resultData) == "table" and tostring(resultData.title or "")) or ""
+        local isArenaMatch = (type(arenaStats) == "table" and (arenaStats.floor_from ~= nil or arenaStats.floor ~= nil))
+            or titleStr:lower():find("climb") ~= nil
+            or ((Config.InArenaRun or getgenv().AA_InArenaRun) and game.PlaceId ~= 8304191830)
+
+        if isArenaMatch then
+            -- Сервер сам присылает этажи в arena_stats: floor_from — пройденный, floor — следующий.
+            local floorFrom = tonumber(arenaStats and arenaStats.floor_from) or tonumber(arenaStats and arenaStats.match_floor) or tonumber(Config.ArenaFloor) or 1
+            local floorNext = tonumber(arenaStats and arenaStats.floor) or (floorFrom + 1)
+            local newFloor = isWin and floorNext or floorFrom
+            if Config.ArenaFloor ~= newFloor then
+                Config.ArenaFloor = newFloor
+                saveConfig()
+            end
+        end
+
+        if Config.AutoNextFloor and isArenaMatch then
+            -- Floor Climb: set_game_finished_vote("replay") запускает СЛЕДУЮЩИЙ этаж в этом же матче
+            -- (match_rematch_started -> _heavens_arena_floor = floor+1). В лобби уходить не нужно.
+            if isWin then
+                notify("Auto Next Floor", "Floor cleared! Starting Floor " .. tostring(Config.ArenaFloor), "chevrons-up", 4)
+            else
+                notify("Auto Next Floor", "Defeat - retrying Floor " .. tostring(Config.ArenaFloor), "rotate-ccw", 4)
+            end
+            local okV, resV = pcall(function()
+                return Endpoints["set_game_finished_vote"]:InvokeServer("replay")
+            end)
+            dbg("arena next floor vote: " .. tostring(okV) .. " / " .. tostring(resV))
+            if not okV or resV == false then
+                -- fallback: выйти в лобби, авто-цикл заново откроет портал на нужный этаж
+                setArenaPending(true)
+                task.wait(0.4)
+                pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("leave") end)
+                task.wait(0.4)
+                pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
+            end
+        elseif Config.AutoNext and not isArenaMatch then
+            -- Обычные (story/raid) матчи: "next_story" -> следующий акт/этап через match_rematch_started
+            if isWin then
+                notify("Match Finished", "Auto Next triggered", "skip-forward", 3)
+                local okN, resN = pcall(function()
+                    return Endpoints["set_game_finished_vote"]:InvokeServer("next_story")
+                end)
+                dbg("auto next vote next_story: " .. tostring(okN) .. " / " .. tostring(resN))
+                if not okN or resN == false then
+                    if Config.AutoReplay then
+                        pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("replay") end)
+                    elseif Config.AutoLeave then
+                        pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("leave") end)
+                        task.wait(0.4)
+                        pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
+                    end
+                end
+            elseif Config.AutoReplay then
+                notify("Match Finished", "Auto Replay triggered", "rotate-ccw", 3)
+                pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("replay") end)
+            elseif Config.AutoLeave then
+                notify("Match Finished", "Returning to Lobby...", "log-out", 3)
+                pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("leave") end)
+                task.wait(0.4)
+                pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
+            end
+        elseif Config.AutoReplay then
             notify("Match Finished", "Auto Replay triggered", "rotate-ccw", 3)
             pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("replay") end)
             task.wait(0.4)

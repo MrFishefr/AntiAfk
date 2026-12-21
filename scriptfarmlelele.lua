@@ -1238,7 +1238,6 @@ SecWebhook:Input({
     Title = "Discord Webhook URL",
     Placeholder = "https://discord.com/api/webhooks/{webhook.id}/{webhook.token}",
     Value = Config.WebhookURL or "",
-    InputIcon = "link",
     Callback = function(txt)
         Config.WebhookURL = tostring(txt):gsub("^%s*(.-)%s*$", "%1")
         saveConfig()
@@ -1248,7 +1247,7 @@ SecWebhook:Input({
 SecWebhook:Toggle({
     Title = "Send Match Results",
     Desc = "Sends match summary embed when game finishes",
-    Icon = "send",
+    Icon = "sparkles",
     Value = Config.SendMatchResults or false,
     Callback = function(v)
         Config.SendMatchResults = v
@@ -1259,7 +1258,7 @@ SecWebhook:Toggle({
 SecWebhook:Toggle({
     Title = "Attach Screen Capture",
     Desc = "Takes a screenshot of the victory/defeat screen and attaches it",
-    Icon = "camera",
+    Icon = "image",
     Value = Config.SendMatchScreenshot or false,
     Callback = function(v)
         Config.SendMatchScreenshot = v
@@ -1270,17 +1269,16 @@ SecWebhook:Toggle({
 SecWebhook:Button({
     Title = "Test Webhook (With Screenshot)",
     Desc = "Sends a test embed with current screen capture",
-    Icon = "check-circle",
+    Icon = "check",
     Callback = function()
         if not Config.WebhookURL or Config.WebhookURL == "" then
-            notify("Webhook", "Enter Discord Webhook URL first!", "alert-circle", 3)
+            notify("Webhook", "Enter Discord Webhook URL first!", "triangle-alert", 3)
             return
         end
         sendMatchWebhook({victory = true, wave = 50})
-        notify("Webhook", "Test embed + screenshot sent!", "send", 3)
+        notify("Webhook", "Test embed + screenshot sent!", "sparkles", 3)
     end
 })
-
 -- ==========================================
 -- 11. ВКЛАДКА MISC & SETTINGS
 -- ==========================================

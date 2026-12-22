@@ -2417,22 +2417,56 @@ local function startAntiAfkMovement()
     if antiAfkRunning then return end
     antiAfkRunning = true
     task.spawn(function()
+        local VIM = game:GetService("VirtualInputManager")
+        local GuiService = game:GetService("GuiService")
+        local keys = { Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D }
+        local mx, my = 300, 200
+        local scr = Vector2.new(1280, 720)
+        local ticks = 0
+        -- нажатие клавиши (несколько вариантов сигнатуры, чтобы работало на любом экзекьюторе)
+        local function tapKey(kc, down)
+            pcall(function() VIM:SendKeyEvent(kc, down, false, game) end)
+            pcall(function() VIM:SendKeyEvent(kc, down, game) end)
+            pcall(function() VIM:SendKeyEvent(down, kc, false, game) end)
+        end
         while Config.AntiAFK and CURRENT_SESSION == getgenv().AA_Hub_Session do
             local char = LocalPlayer.Character
             local hum = char and char:FindFirstChildOfClass("Humanoid")
-            if hum and hum.Health > 0 then
+            local root = hum and hum.Parent and hum.Parent:FindFirstChild("HumanoidRootPart")
+            if hum and hum.Health > 0 and root then
+                ticks = ticks + 1
+                local before = root.Position
+                -- 1) реальная клавиша движения (сбрасывает серверный idle-таймер)
+                local k = keys[math.random(1, #keys)]
+                tapKey(k, true)
+                task.wait(0.05 + math.random() * 0.1)
+                tapKey(k, false)
+                -- 2) ходьба через Humanoid в случайном направлении
                 local ang = math.random() * math.pi * 2
-                local dir = Vector3.new(math.cos(ang), 0, math.sin(ang))
-                pcall(function() hum:Move(dir, true) end)
-                if math.random() < 0.6 then
+                pcall(function() hum:Move(Vector3.new(math.cos(ang), 0, math.sin(ang)), false) end)
+                task.wait(0.12 + math.random() * 0.2)
+                pcall(function() hum:Move(Vector3.zero, false) end)
+                -- 3) прыжок — и клавишей Space, и напрямую
+                if math.random() < 0.8 then
                     pcall(function() hum.Jump = true end)
+                    pcall(function() if hum.Sit then hum.Sit = false end end)
+                    tapKey(Enum.KeyCode.Space, true)
+                    task.wait(0.07)
+                    tapKey(Enum.KeyCode.Space, false)
                 end
-                task.wait(0.2 + math.random() * 0.45)
-                pcall(function() hum:Move(Vector3.zero, true) end)
-                if math.random() < 0.4 then
+                -- 4) шевелим мышью (против кика за полную неактивность)
+                mx = math.clamp(mx + math.random(-60, 60), 1, scr.X - 1)
+                my = math.clamp(my + math.random(-40, 40), 1, scr.Y - 1)
+                pcall(function() VIM:SendMouseMoveEvent(mx, my, game) end)
+                task.wait(0.08 + math.random() * 0.2)
+                -- если за цикл вообще не сдвинулись — тупо прыгаем чаще
+                if math.random() < 0.35 and (root.Position - before).Magnitude < 1 then
                     pcall(function() hum.Jump = true end)
+                    task.wait(0.1)
                 end
-                task.wait(0.15 + math.random() * 0.55)
+                if ticks % 40 == 0 then
+                    dbg("anti-afk tick " .. tostring(ticks) .. " (pos " .. tostring(math.round(root.Position.X)) .. ", " .. tostring(math.round(root.Position.Z)) .. ")")
+                end
             else
                 task.wait(0.4)
             end
@@ -2443,7 +2477,7 @@ end
 
 SecMisc:Toggle({
     Title = "Anti-AFK (Chaotic Walk & Jump)",
-    Desc = "Immediately runs in random directions and jumps to prevent AFK kick",
+    Desc = "Real keypresses (WASD + Space) + Humanoid move + mouse wiggle — prevents AFK kick in any lobby/match",
     Icon = "activity",
     Value = Config.AntiAFK,
     Callback = function(v)

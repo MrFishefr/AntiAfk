@@ -150,6 +150,7 @@ local Config = {
     AutoNext = false,
     AutoNextFloor = false,
     AutoLeaveArenaDefeat = true,
+    SwapToFightOnDefeat = true,
     AutoLeave = false,
     InArenaRun = false,
     Render3D = true,
@@ -168,7 +169,27 @@ local Config = {
     RemoteCommandURL = "https://raw.githubusercontent.com/MrFishefr/AntiAfk/main/remotectl.txt",
     DiscordWebhookURL = "https://discord.com/api/webhooks/1428455694905901176/QAJ3RP8dUxCTKjxDL7rP5ZV_q0ThB575Bl9AQDAdqwsscG7r4aUi3om_HjnqDlItDKKR",
     AutoUpdateScript = true,
-    DiscordControlEnabled = true
+    DiscordControlEnabled = true,
+
+    -- Play Priority (цикл по списку режимов с собственными макросами)
+    AutoPlayPriority = false,
+    PriorityList = {},              -- { {mode="Misty Village (CRD)", stage="Misty Village (Day Stage)", macro="...", plays=1, matchmaking=false}, ... }
+    PriorityIndex = 1,              -- текущий элемент списка
+    PriorityPlaysLeft = 0,          -- осталось сыграть в текущем элементе
+    PriorityLap = 0,                -- сколько полных кругов прошло
+
+    -- макро по умолчанию для каждого режима (задаётся в Macro tab)
+    MacroPerMode = {},
+
+    -- Misty Village / Summer tabs
+    AutoJoinMisty = false,
+    MistyStageName = "",
+    MistyMacro = "",
+    MistyMatchmaking = false,
+    AutoJoinSummer = false,
+    SummerStageName = "",
+    SummerMacro = "",
+    SummerMatchmaking = false
 }
 
 local function saveConfig()
@@ -352,6 +373,55 @@ local function getCurrentYen()
     return 999999999
 end
 
+-- Кэш арена-дефенсов: arena_stock_1/2 и arena_wall из события defense_units_changed.
+-- unit_uuid меняется на каждый новый матч/спавн, поэтому макро хранит СЛОТ, а uuid берёт актуальный.
+local arenaStockCache = {}
+local function refreshArenaStock(payload)
+    if type(payload) ~= "table" then return end
+    for slotName, info in pairs(payload) do
+        if type(info) == "table" then
+            arenaStockCache[tostring(slotName)] = {
+                uuid = tostring(info.unit_uuid or info.uuid or ""),
+                item_id = tostring(info.item_id or ""),
+                used = info.used,
+                cap = info.item_cap
+            }
+        end
+    end
+end
+task.spawn(function()
+    local ev = ServerEvents:WaitForChild("defense_units_changed", 20)
+    if ev then
+        ev.OnClientEvent:Connect(function(...)
+            local payload = ({...})[1]
+            refreshArenaStock(payload)
+        end)
+    end
+    -- повторно запрашиваем магазин арены, чтобы получить свежие слоты (в лобби или перед матчем)
+    task.spawn(function()
+        task.wait(5)
+        pcall(function()
+            local shop = Endpoints:FindFirstChild("get_arena_shop")
+            if shop then refreshArenaStock(shop:InvokeServer()) end
+        end)
+    end)
+end)
+
+-- По uuid дефенса находим слот арены (arena_stock_1 и т.п.)
+local function arenaSlotForUuid(uuid)
+    if type(uuid) ~= "string" then return nil end
+    for slot, info in pairs(arenaStockCache) do
+        if info and info.uuid == uuid then return slot end
+    end
+    return nil
+end
+
+-- Актуальный uuid для слота (на момент проигрывания)
+local function arenaUuidForSlot(slot)
+    local info = arenaStockCache[tostring(slot)]
+    return info and info.uuid or nil
+end
+
 local function serializeVal(val, depth)
     depth = depth or 0
     if depth > 4 then return nil end
@@ -499,11 +569,23 @@ if hookmetamethod and getnamecallmethod and checkcaller then
                         local okS, sv = pcall(serializeVal, v)
                         sArgs[i] = okS and sv or tostring(v)
                     end
-                    table.insert(MacroState.RecordedSteps, {
+                    -- Для spawn_unit в арене: unit_uuid меняется каждый матч, поэтому вместо uuid сохраняем слот
+                    local stepExtra = nil
+                    if rName == "spawn_unit" and type(args[1]) == "string" and args[1]:match("^{") then
+                        local slot = arenaSlotForUuid(args[1])
+                        if slot then
+                            stepExtra = { arenaSlot = slot }
+                        end
+                    end
+                    local step = {
                         remote = rName,
                         cost = cost,
                         args = sArgs
-                    })
+                    }
+                    if stepExtra then
+                        step.arenaSlot = stepExtra.arenaSlot
+                    end
+                    table.insert(MacroState.RecordedSteps, step)
                     local stepNum = #MacroState.RecordedSteps
                     if MacroState.OnStepLogged then
                         pcall(function()
@@ -627,7 +709,10 @@ notify("Chasi's Macro", "Script Ready!", "sparkles", 4)
 
 local TabLobby    = Window:Tab({Title = "Lobby",    Icon = "home"})
 local TabJoiner   = Window:Tab({Title = "Joiner",   Icon = "play"})
-local TabEvents   = Window:Tab({Title = "Events",   Icon = "trophy"})
+local TabEvents   = Window:Tab({Title = "Heaven Stadium",   Icon = "trophy"})
+local TabMisty    = Window:Tab({Title = "Misty Village", Icon = "landmark"})
+local TabSummer   = Window:Tab({Title = "Summer Event", Icon = "sun"})
+local TabPriority = Window:Tab({Title = "Play Priority", Icon = "list-ordered"})
 local TabGame     = Window:Tab({Title = "Game",     Icon = "gamepad-2"})
 local TabMacro    = Window:Tab({Title = "Macro",    Icon = "cpu"})
 local TabWebhook  = Window:Tab({Title = "Webhook",  Icon = "webhook"})
@@ -663,6 +748,37 @@ local function reloadHubFromGit()
         dbg("reload: failed to fetch, keeping current instance")
         reloadInProgress = false
     end
+end
+
+-- Проверка: изменился ли скрипт на GitHub. Если да — перезагружаемся.
+-- Вызывается из авто-апдейт-цикла (раз в 60с) и после конца матча в арене.
+local function checkHubUpdate()
+    if not Config.AutoUpdateScript or reloadInProgress then return end
+    local ok, body = pcall(function()
+        return HttpService:GetAsync(SCRIPT_URL .. "?t=" .. tostring(os.time()), true)
+    end)
+    if not ok or type(body) ~= "string" or #body < 100 then return end
+    local sig = tostring(#body) .. ":" .. (body:sub(#body - 60))
+    local lastSig = getgenv().AA_HubSourceSig
+    if type(lastSig) ~= "string" or lastSig == "" then
+        getgenv().AA_HubSourceSig = sig -- первая проверка = база
+        return
+    end
+    if sig ~= lastSig then
+        dbg("auto-update: new hub version detected (" .. #body .. " bytes)")
+        notify("Remote", "New hub version found on GitHub - updating...", "refresh-cw", 5)
+        getgenv().AA_HubSourceSig = sig
+        task.spawn(function() task.wait(1.0) reloadHubFromGit() end)
+    end
+end
+
+-- вызов проверки через N секунд (используется после game_finished)
+local function scheduleHubUpdateCheck(delaySec)
+    task.spawn(function()
+        task.wait(delaySec or 5)
+        if CURRENT_SESSION ~= getgenv().AA_Hub_Session then return end
+        checkHubUpdate()
+    end)
 end
 
 -- ==========================================
@@ -1099,7 +1215,8 @@ SecArena:Button({
     end
 })
 
-SecArena:Dropdown({
+local ArenaModeDropdown
+ArenaModeDropdown = SecArena:Dropdown({
     Title = "Arena Mode",
     Values = {"Floor Climb", "Fight", "Training", "Survival"},
     Value = (Config.ArenaMode == "Fight" or Config.ArenaMode == "Training" or Config.ArenaMode == "Survival") and Config.ArenaMode or "Floor Climb",
@@ -1108,6 +1225,18 @@ SecArena:Dropdown({
         saveConfig()
     end
 })
+
+-- Свап режима хард-кодом (держит UI-дропдаун в актуальном состоянии)
+local function setArenaModeUI(mode)
+    Config.ArenaMode = mode
+    saveConfig()
+    pcall(function()
+        if ArenaModeDropdown and ArenaModeDropdown.Select then
+            ArenaModeDropdown:Select(mode)
+        end
+    end)
+    notify("Arena Mode", "Switched to " .. tostring(mode), "shuffle", 3)
+end
 
 ArenaFloorPara = SecArena:Paragraph({
     Title = "Current Floor (auto, not editable)",
@@ -1208,6 +1337,17 @@ SecArena:Toggle({
     end
 })
 
+SecArena:Toggle({
+    Title = "Swap to Fight on Defeat",
+    Desc = "After a Floor Climb loss -> switch Arena Mode to Fight (replays max-1 floor)",
+    Icon = "shuffle",
+    Value = Config.SwapToFightOnDefeat,
+    Callback = function(v)
+        Config.SwapToFightOnDefeat = v
+        saveConfig()
+    end
+})
+
 -- Игровые настройки хордов (из дампов): toggle_setting("auto_skip_horde", bool) / toggle_setting("never_skip_horde", bool)
 -- Три состояния хордов в игре: Ask / Yes / No
 --   Yes (On):  auto_skip_horde = true,  never_skip_horde = false -> скипает хорды
@@ -1253,6 +1393,517 @@ SecArena:Button({
         end)
     end
 })
+
+-- ==========================================
+-- 7.5 MISTY VILLAGE + SUMMER EVENT + PLAY PRIORITY
+-- ==========================================
+dbg("section 7.5: misty village / summer / play priority")
+
+-- Общий запуск этапа джойнером (mode = ключ RAW_JOINER_DB, stageName - отображаемое имя)
+local function startJoinerStage(mode, stageId, stageName, useMM, macroName)
+    Config.JoinMode = mode
+    Config.JoinMapId = stageId
+    Config.JoinMapName = stageName
+    Config.AutoMatchmaking = toboolean(useMM)
+    if macroName and macroName ~= "" and macroName ~= "None" then
+        Config.SelectedMacro = macroName
+        if not Config.AutoPlayMacro then
+            Config.AutoPlayMacro = true
+        end
+    elseif type(Config.MacroPerMode) == "table" and Config.MacroPerMode[mode] and Config.MacroPerMode[mode] ~= "" then
+        Config.SelectedMacro = Config.MacroPerMode[mode]
+    end
+    saveConfig()
+    if game.PlaceId == 8304191830 then
+        Config.AutoJoin = true
+        saveConfig()
+        task.spawn(runJoinStep)
+    else
+        -- не лобби: значит уже в катке или в арена-лобби, просто ждём
+        dbg("startJoinerStage: not in main lobby (place=" .. tostring(game.PlaceId) .. ")")
+    end
+end
+
+local function toboolean(v)
+    if v == true or v == false then return v end
+    return v == "true" or v == "yes" or v == 1 or v == "1" or v == "On"
+end
+
+local function getAllMacrosToArray()
+    local arr = {"None"}
+    for _, m in ipairs(getMacros()) do arr[#arr + 1] = m end
+    return arr
+end
+
+-- ---------- 7.5.1 MISTY VILLAGE ----------
+local SecMisty = TabMisty:Section({Title = "Misty Village (Swordsmith Village)", Opened = true})
+local mistyStages = RAW_JOINER_DB["Misty Village (CRD)"] or {}
+local mistyStageNames = {}
+for _, st in ipairs(mistyStages) do mistyStageNames[#mistyStageNames + 1] = st.name end
+
+SecMisty:Paragraph({
+    Title = "Misty Village",
+    Desc = "Day / Night / Blood Moon stages + Misty Tower. Earns Stadium Tickets. Launches from the main lobby.",
+})
+
+SecMisty:Dropdown({
+    Title = "Misty Stage",
+    Values = mistyStageNames,
+    Value = Config.MistyStageName or mistyStageNames[1] or "",
+    Callback = function(val)
+        Config.MistyStageName = parseDropVal(val)
+        saveConfig()
+    end
+})
+
+SecMisty:Dropdown({
+    Title = "Misty Macro",
+    Values = getAllMacrosToArray(),
+    Value = Config.MistyMacro or "None",
+    Callback = function(val)
+        Config.MistyMacro = parseDropVal(val)
+        if type(Config.MacroPerMode) == "table" then
+            Config.MacroPerMode["Misty Village (CRD)"] = Config.MistyMacro
+        end
+        saveConfig()
+    end
+})
+
+SecMisty:Toggle({
+    Title = "Auto Matchmaking (Misty)",
+    Desc = "On = matchmaking, Off = solo",
+    Icon = "users",
+    Value = toboolean(Config.MistyMatchmaking),
+    Callback = function(v)
+        Config.MistyMatchmaking = v
+        saveConfig()
+    end
+})
+
+SecMisty:Button({
+    Title = "Start Misty Village",
+    Icon = "landmark",
+    Callback = function()
+        local stName = Config.MistyStageName or mistyStageNames[1]
+        local stId = getStageIdByName("Misty Village (CRD)", stName)
+        notify("Misty Village", "Starting " .. tostring(stName) .. "...", "landmark", 3)
+        startJoinerStage("Misty Village (CRD)", stId, stName, Config.MistyMatchmaking, Config.MistyMacro)
+    end
+})
+
+SecMisty:Toggle({
+    Title = "Auto Join Misty Village",
+    Desc = "Re-queues Misty Village from lobby on loop",
+    Icon = "repeat",
+    Value = Config.AutoJoinMisty,
+    Callback = function(v)
+        Config.AutoJoinMisty = v
+        saveConfig()
+        if v then
+            Config.JoinMode = "Misty Village (CRD)"
+            if not Config.JoinMapId or not RAW_JOINER_DB[Config.JoinMode] then
+                local st = (RAW_JOINER_DB["Misty Village (CRD)"] or {})[1]
+                if st then
+                    Config.JoinMapId = st.id
+                    Config.JoinMapName = st.name
+                end
+            end
+            Config.AutoJoin = true
+            saveConfig()
+            task.spawn(runJoinStep)
+        end
+    end
+})
+
+-- ---------- 7.5.2 SUMMER EVENT ----------
+local SecSummer = TabSummer:Section({Title = "Summer Event (Summer Hunt)", Opened = true})
+local summerStages = {}
+for _, st in ipairs(RAW_JOINER_DB["Special Events"] or {}) do
+    if st.id:find("summer") then summerStages[#summerStages + 1] = st end
+end
+local summerStageNames = {}
+for _, st in ipairs(summerStages) do summerStageNames[#summerStageNames + 1] = st.name end
+if #summerStageNames == 0 then summerStageNames[1] = "Summer Event: Summer Hunt" end
+
+SecSummer:Paragraph({
+    Title = "Summer Event",
+    Desc = "Summer Hunt + Portal. Launches from the main lobby. Earns Pearls & Tickets.",
+})
+
+SecSummer:Dropdown({
+    Title = "Summer Stage",
+    Values = summerStageNames,
+    Value = Config.SummerStageName or summerStageNames[1] or "",
+    Callback = function(val)
+        Config.SummerStageName = parseDropVal(val)
+        saveConfig()
+    end
+})
+
+SecSummer:Dropdown({
+    Title = "Summer Macro",
+    Values = getAllMacrosToArray(),
+    Value = Config.SummerMacro or "None",
+    Callback = function(val)
+        Config.SummerMacro = parseDropVal(val)
+        if type(Config.MacroPerMode) == "table" then
+            Config.MacroPerMode["Special Events"] = Config.SummerMacro
+        end
+        saveConfig()
+    end
+})
+
+SecSummer:Toggle({
+    Title = "Auto Matchmaking (Summer)",
+    Desc = "On = matchmaking, Off = solo",
+    Icon = "users",
+    Value = toboolean(Config.SummerMatchmaking),
+    Callback = function(v)
+        Config.SummerMatchmaking = v
+        saveConfig()
+    end
+})
+
+SecSummer:Button({
+    Title = "Start Summer Event",
+    Icon = "sun",
+    Callback = function()
+        local stName = Config.SummerStageName or summerStageNames[1]
+        local stId = getStageIdByName("Special Events", stName)
+        notify("Summer Event", "Starting " .. tostring(stName) .. "...", "sun", 3)
+        startJoinerStage("Special Events", stId, stName, Config.SummerMatchmaking, Config.SummerMacro)
+    end
+})
+
+SecSummer:Toggle({
+    Title = "Auto Join Summer Event",
+    Desc = "Re-queues Summer Event from lobby on loop",
+    Icon = "repeat",
+    Value = Config.AutoJoinSummer,
+    Callback = function(v)
+        Config.AutoJoinSummer = v
+        saveConfig()
+        if v then
+            local st = (summerStages or {})[1] or {id = "summer2_event", name = "Summer Event: Summer Hunt"}
+            Config.JoinMode = "Special Events"
+            Config.JoinMapId = st.id
+            Config.JoinMapName = st.name
+            Config.AutoJoin = true
+            saveConfig()
+            task.spawn(runJoinStep)
+        end
+    end
+})
+
+-- ---------- 7.5.3 PLAY PRIORITY ----------
+local SecPriority = TabPriority:Section({Title = "Auto Play Priority (Loop)", Opened = true})
+
+local PriorityState = {
+    running = false,
+    token = 0,
+    currentIdx = 1,
+    playsLeft = 0
+}
+
+local priorityStatusPara
+local function priorityStatusText()
+    local list = Config.PriorityList or {}
+    local cur = list[PriorityState.currentIdx] or list[Config.PriorityIndex] or list[1]
+    local label = cur and (tostring(cur.stage or cur.mode or "?") .. (cur.macro and cur.macro ~= "" and (" [" .. cur.macro .. "]") or "")) or "(empty list)"
+    return string.format("List: %d | Now: %s | Plays left: %s | Lap: %s",
+        #list, label, tostring(PriorityState.playsLeft), tostring(Config.PriorityLap or 0))
+end
+local function updatePriorityStatus()
+    if priorityStatusPara and priorityStatusPara.SetDesc then
+        pcall(function() priorityStatusPara:SetDesc(priorityStatusText()) end)
+    end
+end
+
+SecPriority:Paragraph({
+    Title = "How it works",
+    Desc = "Add modes below (each with its own macro / plays / matchmaking). When enabled, the script plays each mode N matches, then moves to the next, then wraps to the first forever.",
+})
+
+local SecPriorityList = TabPriority:Section({Title = "Priority List", Opened = true})
+
+local function priorityListDesc()
+    local list = Config.PriorityList or {}
+    if #list == 0 then return "(empty — add modes below)" end
+    local parts = {}
+    for i, e in ipairs(list) do
+        parts[#parts + 1] = string.format("%d. %s x%s (%s)%s", i, tostring(e.stage or "?"), tostring(e.plays or 1),
+            toboolean(e.matchmaking) and "MM" or "solo", (e.macro and e.macro ~= "" and (" [" .. e.macro .. "]") or ""))
+    end
+    return table.concat(parts, " | ")
+end
+
+local priorityListPara
+SecPriorityList:Paragraph({
+    Title = "Current Priority List",
+    Desc = priorityListDesc(),
+})
+priorityListPara = SecPriorityList:Paragraph({Title = " ", Desc = " "})
+
+local function refreshPriorityListUI()
+    if priorityListPara and priorityListPara.SetDesc then
+        pcall(function() priorityListPara:SetDesc(priorityListDesc()) end)
+    end
+    updatePriorityStatus()
+end
+
+local function priorityAddEntry(mode, stageName, macro, plays, mm)
+    if type(Config.PriorityList) ~= "table" then Config.PriorityList = {} end
+    local stId = getStageIdByName(mode, stageName)
+    Config.PriorityList[#Config.PriorityList + 1] = {
+        mode = mode,
+        stage = stageName,
+        stageId = stId,
+        macro = macro or "",
+        plays = tonumber(plays) or 1,
+        matchmaking = toboolean(mm)
+    }
+    saveConfig()
+    refreshPriorityListUI()
+end
+
+local function priorityRemoveLast()
+    local list = Config.PriorityList or {}
+    if #list > 0 then
+        table.remove(list, #list)
+        saveConfig()
+        refreshPriorityListUI()
+    end
+end
+
+-- формат строки для добавления: "Режим | Этап | Макро | Кол-во | MM(1/0)"
+local priorityAddInput
+SecPriorityList:Input({
+    Title = "Add entry (format)",
+    Placeholder = 'Misty Village (CRD) | Misty Village (Day Stage) | MyMacro | 3 | 0',
+    Callback = function(val)
+        local okData = tostring(val)
+        local modeName, stageName, macroName, playsStr, mmStr = okData:match("^%s*(.-)%s*|%s*(.-)%s*|%s*(.-)%s*|%s*(%d+)%s*|%s*(%d+)%s*$")
+        local mode = modeName or (RAW_JOINER_DB and next(RAW_JOINER_DB) and (function() for k in pairs(RAW_JOINER_DB) do return k end end)() or "Story")
+        local stage = stageName or (mode and (RAW_JOINER_DB[mode] or {})[1] and (RAW_JOINER_DB[mode])[1].name or "Misty Village (Day Stage)")
+        if not stageName then
+            -- упрощённый формат: "Этап | Макро | Кол-во" для текущего режима джойнера
+            local s2, m2, p2, mm2 = okData:match("^%s*(.-)%s*|%s*(.-)%s*|%s*(%d+)%s*|%s*(%d+)%s*$")
+            if s2 then
+                stage = s2; macroName = m2; playsStr = p2; mmStr = mm2
+                mode = Config.JoinMode or "Story"
+            else
+                notify("Play Priority", "Invalid format. Use: Mode | Stage | Macro | Plays | MM(0/1)", "triangle-alert", 5)
+                return
+            end
+        end
+        priorityAddEntry(mode, stage, macroName or "None", tonumber(playsStr) or 1, mmStr and mmStr ~= "0" and mmStr ~= "false")
+        notify("Play Priority", "Added: " .. tostring(stage), "check-circle", 3)
+    end
+})
+
+SecPriorityList:Button({
+    Title = "Add Current Joiner Mode",
+    Desc = "Adds whatever is selected in Joiner tab (Story/Misty/Summer) with its macro",
+    Icon = "plus",
+    Callback = function()
+        local m = Config.JoinMode or "Story"
+        local stName = Config.JoinMapName or Config.JoinMapId or "Planet Greenie (Namek)"
+        local defMacro = (type(Config.MacroPerMode) == "table" and Config.MacroPerMode[m]) or Config.MistyMacro or Config.SummerMacro or Config.SelectedMacro
+        priorityAddEntry(m, stName, defMacro or "None", 1, Config.AutoMatchmaking)
+        notify("Play Priority", "Added current joiner mode.", "check-circle", 3)
+    end
+})
+
+SecPriorityList:Button({
+    Title = "Remove Last Entry",
+    Icon = "minus",
+    Callback = function()
+        priorityRemoveLast()
+    end
+})
+
+SecPriorityList:Button({
+    Title = "Clear List",
+    Icon = "trash-2",
+    Callback = function()
+        Config.PriorityList = {}
+        Config.PriorityIndex = 1
+        Config.PriorityLap = 0
+        saveConfig()
+        refreshPriorityListUI()
+        notify("Play Priority", "List cleared.", "trash-2", 3)
+    end
+})
+
+-- Loop: скажем PriorityManager в фоне обрабатывает лист независимо от UI
+local priorityLoopRunning = false
+local function priorityStop()
+    priorityLoopRunning = false
+    PriorityState.token = PriorityState.token + 1
+    Config.AutoPlayPriority = false
+    saveConfig()
+    updatePriorityStatus()
+end
+
+local function priorityStart()
+    local list = Config.PriorityList or {}
+    if #list == 0 then
+        notify("Play Priority", "Priority list is empty!", "triangle-alert", 4)
+        return false
+    end
+    priorityLoopRunning = true
+    PriorityState.token = PriorityState.token + 1
+    local myToken = PriorityState.token
+    Config.AutoPlayPriority = true
+    if type(Config.PriorityIndex) ~= "number" or Config.PriorityIndex < 1 or Config.PriorityIndex > #list then
+        Config.PriorityIndex = 1
+    end
+    PriorityState.currentIdx = Config.PriorityIndex or 1
+    PriorityState.playsLeft = 0
+    saveConfig()
+    updatePriorityStatus()
+
+    task.spawn(function()
+        while priorityLoopRunning and myToken == PriorityState.token and CURRENT_SESSION == getgenv().AA_Hub_Session do
+            local listNow = Config.PriorityList or {}
+            if #listNow == 0 then
+                priorityStop()
+                return
+            end
+            -- цикл: если индекс вышел за пределы — вернуться к первому (бесконечно по кругу)
+            if PriorityState.currentIdx > #listNow then
+                PriorityState.currentIdx = 1
+                Config.PriorityIndex = 1
+                Config.PriorityLap = (tonumber(Config.PriorityLap) or 0) + 1
+                saveConfig()
+                updatePriorityStatus()
+            end
+            local entry = listNow[PriorityState.currentIdx]
+            if not entry then
+                priorityStop()
+                return
+            end
+            -- устанавливаем конфиг джойнера на этот режим
+            Config.PriorityIndex = PriorityState.currentIdx
+            Config.JoinMode = entry.mode or "Story"
+            Config.JoinMapId = entry.stageId or getStageIdByName(entry.mode, entry.stage) or "namek"
+            Config.JoinMapName = entry.stage or "?"
+            local useMM = toboolean(entry.matchmaking)
+            Config.AutoMatchmaking = useMM
+            if entry.macro and entry.macro ~= "" and entry.macro ~= "None" then
+                Config.SelectedMacro = entry.macro
+            elseif type(Config.MacroPerMode) == "table" and Config.MacroPerMode[entry.mode] then
+                Config.SelectedMacro = Config.MacroPerMode[entry.mode]
+            end
+            Config.AutoJoin = true
+            Config.AutoPlayMacro = Config.SelectedMacro and Config.SelectedMacro ~= "" and Config.SelectedMacro ~= "None"
+            saveConfig()
+            if PriorityState.playsLeft <= 0 then
+                PriorityState.playsLeft = tonumber(entry.plays) or 1
+                saveConfig()
+                updatePriorityStatus()
+            end
+            notify("Play Priority", string.format("Now: %s (%d/%d) plays left %d", tostring(entry.stage), PriorityState.currentIdx, #listNow, PriorityState.playsLeft), "list-ordered", 4)
+            dbg("priority -> mode=" .. tostring(entry.mode) .. " stage=" .. tostring(entry.stage) .. " playsLeft=" .. tostring(PriorityState.playsLeft))
+
+            -- ждём нахождения в лобби и запускаем джойнер
+            local startedMatch = false
+            local idleTicks = 0
+            while priorityLoopRunning and myToken == PriorityState.token and CURRENT_SESSION == getgenv().AA_Hub_Session do
+                task.wait(2)
+                if not priorityLoopRunning or myToken ~= PriorityState.token then break end
+                if game.PlaceId == 8304191830 then
+                    if not joinInProgress then
+                        task.spawn(runJoinStep)
+                    end
+                else
+                    -- уже не в мейн-лобби = матч/арена идёт; ждём game_finished чтобы уменьшить playsLeft
+                    startedMatch = true
+                    idleTicks = 0
+                end
+                -- если долго ничего (упал в лобби без матча) — 60 тиков * 2с = 2 мин профильтровать
+                idleTicks = idleTicks + 1
+                if startedMatch and idleTicks > 600 then
+                    dbg("priority: match stuck, re-queuing from lobby")
+                    startedMatch = false
+                    idleTicks = 0
+                end
+                if PriorityState.playsLeft <= 0 then
+                    break
+                end
+            end
+            if not priorityLoopRunning or myToken ~= PriorityState.token then break end
+            -- переходим к следующему режиму
+            PriorityState.currentIdx = PriorityState.currentIdx + 1
+            Config.PriorityIndex = PriorityState.currentIdx
+            saveConfig()
+            updatePriorityStatus()
+        end
+        -- конец цикла
+        priorityLoopRunning = false
+        Config.AutoPlayPriority = false
+        saveConfig()
+        updatePriorityStatus()
+        dbg("play priority loop finished")
+    end)
+    return true
+end
+
+-- перехват конца матча: уменьшаем playsLeft текущего элемента приоритета
+local function priorityOnMatchEnd()
+    if Config.AutoPlayPriority and priorityLoopRunning and Config.PriorityList and #(Config.PriorityList or {}) > 0 then
+        PriorityState.playsLeft = (tonumber(PriorityState.playsLeft) or 0) - 1
+        if PriorityState.playsLeft <= 0 then
+            dbg("priority: entry finished plays, moving to next")
+        end
+        saveConfig()
+        updatePriorityStatus()
+    end
+end
+
+local SecPriorityControl = TabPriority:Section({Title = "Control", Opened = true})
+
+SecPriorityControl:Toggle({
+    Title = "Auto Play Priority",
+    Desc = "Enables the infinite priority loop",
+    Icon = "toggle-right",
+    Value = Config.AutoPlayPriority,
+    Callback = function(v)
+        if v then
+            local ok = priorityStart()
+            if not ok then
+                task.defer(function()
+                    pcall(function()
+                        if PlayToggle and PlayToggle.Set then PlayToggle:Set(false) end
+                    end)
+                end)
+            end
+        else
+            priorityStop()
+        end
+    end
+})
+
+priorityStatusPara = SecPriorityControl:Paragraph({
+    Title = "Priority Status",
+    Desc = priorityStatusText(),
+})
+
+SecPriorityControl:Button({
+    Title = "Force Next Mode",
+    Desc = "Skips the current mode and moves to the next",
+    Icon = "skip-forward",
+    Callback = function()
+        PriorityState.playsLeft = 0
+        if Config.AutoPlayPriority then
+            pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("leave") end)
+            pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
+        end
+        updatePriorityStatus()
+    end
+})
+
+refreshPriorityListUI()
 
 -- ==========================================
 -- 8. ВКЛАДКА GAME
@@ -1394,6 +2045,209 @@ MacroDropdown = SecMacro:Dropdown({
     end
 })
 
+-- ==========================================
+-- 9.0 IMPORT / EXPORT / EQUIP MACRO UNITS
+-- ==========================================
+dbg("section 9.0: import/export/equip macro units")
+
+local EXPORT_FOLDER = "Chasi Macro/exports"
+if makefolder and isfolder and not isfolder(EXPORT_FOLDER) then
+    pcall(function() makefolder(EXPORT_FOLDER) end)
+end
+
+-- Экспорт выбранного макроса: копия файла в Chasi Macro/exports/<name>.json + читаемый текст в workspace
+local function exportMacro(name)
+    name = tostring(name or "")
+    if readfile and writefile and name ~= "" and name ~= "None" then
+        local clean = tostring(name):gsub(string.char(92), "/"):match("([^/]+)$") or name
+        local srcPath = MACRO_FOLDER .. "/" .. clean .. ".json"
+        if isfile and isfile(srcPath) then
+            local ok, body = pcall(readfile, srcPath)
+            if ok and body and body ~= "" then
+                pcall(function()
+                    if makefolder and not isfolder(EXPORT_FOLDER) then makefolder(EXPORT_FOLDER) end
+                    writefile(EXPORT_FOLDER .. "/" .. clean .. ".json", body)
+                end)
+                notify("Macro Export", "Exported '" .. clean .. "' to exports folder", "package", 3)
+                return true, EXPORT_FOLDER .. "/" .. clean .. ".json"
+            else
+                notify("Macro Export", "Cannot read source macro!", "triangle-alert", 3)
+            end
+        else
+            notify("Macro Export", "Macro file not found: " .. tostring(srcPath), "triangle-alert", 3)
+        end
+    elseif name == "" or name == "None" then
+        notify("Macro Export", "Select a macro to export first!", "triangle-alert", 3)
+    end
+    return false
+end
+
+-- Импорт: читает JSON из exports-папки (минимальную валидацию) и сохраняет как новый макрос
+local function importMacro(name)
+    name = tostring(name or "")
+    if readfile and writefile then
+        local clean = tostring(name):gsub(string.char(92), "/"):match("([^/]+)$") or name
+        local candidates = {
+            EXPORT_FOLDER .. "/" .. clean .. ".json",
+            MACRO_FOLDER .. "/" .. clean .. ".json",
+            clean:match("%.json$") and clean or (clean .. ".json")
+        }
+        for _, path in ipairs(candidates) do
+            if isfile and isfile(path) then
+                local ok, body = pcall(readfile, path)
+                if ok and body and #body > 2 then
+                    local okDec, data = pcall(HttpService.JSONDecode, HttpService, body)
+                    if okDec and type(data) == "table" then
+                        local targetName = clean:match("([^/]+)%.json$") or clean
+                        pcall(function() writefile(MACRO_FOLDER .. "/" .. targetName .. ".json", body) end)
+                        if MacroDropdown and MacroDropdown.Refresh then
+                            pcall(function() MacroDropdown:Refresh(getMacros()) end)
+                        end
+                        notify("Macro Import", "Imported '" .. targetName .. "'", "file-down", 3)
+                        return true, targetName
+                    else
+                        notify("Macro Import", "Invalid JSON in " .. tostring(path), "triangle-alert", 3)
+                        return false
+                    end
+                end
+            end
+        end
+        notify("Macro Import", "No macro file found at " .. tostring(clean), "triangle-alert", 3)
+    end
+    return false
+end
+
+-- Собираем uuid юнитов, используемых макросом (шаги spawn_unit с perm uuid этого игрока)
+local function collectMacroUnitUuids(steps)
+    local uuids = {}
+    local seen = {}
+    for _, st in ipairs(steps or {}) do
+        if st and st.remote == "spawn_unit" and type(st.args) == "table" then
+            local a1 = st.args[1]
+            if type(a1) == "string" and a1:match("^{") then
+                if not seen[a1] then seen[a1] = true; uuids[#uuids + 1] = a1 end
+            end
+        end
+    end
+    return uuids
+end
+
+-- Экипировка юнитов, используемых макросом: ищем карточку в PlayerTeam по uuid и кликаем Equip.
+-- Fallback: ремоут equip_unit(uuid). Работает из лобби.
+local function equipMacroUnits(macroName)
+    macroName = tostring(macroName or "")
+    if macroName == "" or macroName == "None" then
+        notify("Macro", "Select a macro to equip units from!", "triangle-alert", 3)
+        return false
+    end
+    local steps = loadMacro(macroName)
+    local uuids = collectMacroUnitUuids(steps)
+    if #uuids == 0 then
+        notify("Macro", "No unit spawns found in this macro", "triangle-alert", 3)
+        return false
+    end
+    notify("Macro", "Equipping " .. tostring(#uuids) .. " unit(s) from '" .. macroName .. "'...", "swords", 4)
+
+    local equippedCount = 0
+    local function clickEquipForUuid(targetUuid)
+        -- вариант 1: ремоут equip_unit(uuid) пробуем несколько сигнатур в pcall
+        local eq = Endpoints:FindFirstChild("equip_unit")
+        if eq then
+            for _, args in ipairs({
+                { targetUuid },
+                { targetUuid, false },
+                { targetUuid, true }
+            }) do
+                local okRes, res = pcall(function() return eq:InvokeServer(unpack(args)) end)
+                if okRes and res ~= nil and res ~= false then
+                    equippedCount = equippedCount + 1
+                    dbg("equip via remote: " .. targetUuid .. " -> " .. tostring(res))
+                    return true
+                end
+            end
+        end
+        -- вариант 2: поиск карточки в PlayerTeam GUI с этим uuid
+        for _, btn in ipairs(PlayerGui:GetDescendants()) do
+            pcall(function()
+                local found = false
+                for _, n in ipairs({ "unit_uuid", "uuid", "UnitUUID", "_unit_uuid" }) do
+                    local attr = btn:GetAttribute(n)
+                    if attr == targetUuid then found = true break end
+                end
+                if not found and btn:FindFirstChild("unit_uuid") then
+                    local v = btn:FindFirstChild("unit_uuid")
+                    if v and v.Value == targetUuid then found = true end
+                end
+                if found and btn:IsA("GuiButton") then
+                    triggerButton(btn)
+                    equippedCount = equippedCount + 1
+                end
+            end)
+        end
+        return false
+    end
+
+    for i, uuid in ipairs(uuids) do
+        pcall(function() clickEquipForUuid(uuid) end)
+        task.wait(0.4)
+    end
+    notify("Macro", "Equip done: " .. tostring(equippedCount) .. "/" .. tostring(#uuids) .. " units handled", equippedCount > 0 and "check-circle" or "triangle-alert", 4)
+    return equippedCount > 0
+end
+
+SecMacro:Button({
+    Title = "Export Selected Macro",
+    Desc = "Copies the selected macro .json into 'Chasi Macro/exports'",
+    Icon = "package",
+    Callback = function()
+        exportMacro(Config.SelectedMacro)
+    end
+})
+
+SecMacro:Button({
+    Title = "Import Macro",
+    Desc = "Loads <name>.json from 'Chasi Macro/exports' (or .json path) as a new macro",
+    Icon = "file-down",
+    Callback = function()
+        local okImp = false
+        -- пробуем импортировать из exports если там ровно один новый файл
+        if listfiles and isfolder and isfolder(EXPORT_FOLDER) then
+            local files = listfiles(EXPORT_FOLDER)
+            if #files == 1 then
+                local f = tostring(files[1]):gsub(string.char(92), "/"):match("([^/]+)$")
+                okImp = importMacro(f)
+            elseif #files == 0 then
+                notify("Macro Import", "No .json files in exports folder", "triangle-alert", 3)
+            else
+                notify("Macro Import", "Multiple files in exports — rename one, or type name in Import field", "triangle-alert", 4)
+            end
+        else
+            notify("Macro Import", "exports folder not readable — put a .json there manually", "triangle-alert", 3)
+        end
+        if not okImp then
+            notify("Macro Import", "Open 'Chasi Macro/exports' and drop a macro .json to import it", "info", 4)
+        end
+    end
+})
+
+local importNameInput
+SecMacro:Input({
+    Title = "Import by name (.json in exports)",
+    Placeholder = "my_macro.json",
+    Callback = function(txt)
+        importMacro(tostring(txt))
+    end
+})
+
+SecMacro:Button({
+    Title = "Equip Macro Units",
+    Desc = "Equips the units used by the selected macro (uuid cards / equip_unit remote)",
+    Icon = "swords",
+    Callback = function()
+        task.spawn(function() equipMacroUnits(Config.SelectedMacro) end)
+    end
+})
+
 local MacroStatusPara = SecMacro:Paragraph({
     Title = "Macro Activity Log",
     Desc = "Ready (Money-based execution)."
@@ -1491,6 +2345,17 @@ local function beginMacroPlayback()
                 local rem = Endpoints:FindFirstChild(st.remote)
                 if rem then
                     local realArgs = deserializeVal(st.args)
+                    -- Dynamics: для spawn_unit в арене подставляем актуальный uuid (меняется каждый матч)
+                    if st.remote == "spawn_unit" and st.arenaSlot then
+                        local freshUuid = arenaUuidForSlot(st.arenaSlot)
+                        if freshUuid and type(realArgs[1]) == "string" then
+                            local oldUuid = realArgs[1]
+                            realArgs[1] = freshUuid
+                            if oldUuid ~= freshUuid then
+                                dbg("macro: swapped arena uuid " .. tostring(st.arenaSlot) .. " " .. oldUuid .. " -> " .. freshUuid)
+                            end
+                        end
+                    end
                     pcall(function() rem:InvokeServer(unpack(realArgs)) end)
                 end
                 task.wait(0.35)
@@ -1554,15 +2419,24 @@ PlayToggle = SecMacro:Toggle({
     end
 })
 
--- Авто-возобновление после загрузки/телепорта: если Play был включён, в матче макрос стартует сам
+-- Авто-возобновление после загрузки/телепорта: если Play включён, макрос сам стартует в матче.
+-- Раньше тут был одноразовый запуск через 2с c проверкой PlaceId ~= 8304191830, но арена-лобби
+-- тоже имеет PlaceId 8304191830 — поэтому после телепорта во флуры макрос молча не стартовал,
+-- пока не переключить тогл. Теперь страж-цикл каждые 3с сам запускает макрос в матче.
 task.spawn(function()
-    task.wait(2)
-    if Config.AutoPlayMacro and game.PlaceId ~= 8304191830 and CURRENT_SESSION == getgenv().AA_Hub_Session then
-        local ok, err = beginMacroPlayback()
-        if ok then
-            dbg("macro auto-resumed after load (infinite mode)")
-        else
-            dbg("macro auto-resume failed: " .. tostring(err))
+    task.wait(3)
+    while CURRENT_SESSION == getgenv().AA_Hub_Session do
+        task.wait(3)
+        if Config.AutoPlayMacro and not MacroState.IsPlaying and not MacroState.IsRecording then
+            -- стартуем только в боевом месте (Не в основных лобби 8304191830)
+            if game.PlaceId ~= 8304191830 then
+                local ok, err = beginMacroPlayback()
+                if ok then
+                    dbg("macro auto-resumed in match place " .. tostring(game.PlaceId))
+                else
+                    dbg("macro auto-resume failed: " .. tostring(err))
+                end
+            end
         end
     end
 end)
@@ -2172,6 +3046,23 @@ local function sendMatchWebhook(resultData, isTest)
     local pearls   = fmtInt(statVal("_resourceSummerPearls"))
     local legacy   = fmtInt(statVal("_resourceGemsLegacy"))
     local trophies = fmtInt(statVal("trophies"))
+    local tickets  = fmtInt(statVal("_resourceArenaTickets"))
+    if tickets == "0" or tickets == nil then
+        -- arena_ticket может лежать в инвентаре (ValueBase counter) — ищем по игроку
+        local tk = statVal("arena_ticket")
+        tickets = (type(tk) == "number" and fmtInt(tk)) or "0"
+    end
+    local allRes = {}
+    if st then
+        for _, ch in ipairs(st:GetChildren()) do
+            if ch.Name:match("^_resource") and ch:IsA("ValueBase") then
+                local okV, vv = pcall(function() return ch.Value end)
+                if okV and type(vv) == "number" then
+                    allRes[#allRes + 1] = tostring(ch.Name:gsub("^_resource", "")) .. ": " .. fmtInt(vv)
+                end
+            end
+        end
+    end
 
     local E = {
         USER    = "👤",
@@ -2289,6 +3180,8 @@ local function sendMatchWebhook(resultData, isTest)
         .. "Winrate: " .. string.format("%.1f%%", winrate) .. " (" .. tostring(wins) .. "W / " .. tostring(losses) .. "L / " .. tostring(totalGames) .. " games)\n"
         .. "Balance: " .. E.GEMS .. " " .. gems .. " | " .. E.GOLD .. " " .. gold .. " | " .. E.TROPHY .. " " .. trophies
         .. "\n" .. E.CANDY .. " " .. candies .. " | " .. E.PEARL .. " " .. pearls .. " | Legacy: " .. legacy
+        .. "\n🎟️ Tickets: " .. tostring(tickets)
+        .. (#allRes > 0 and ("\nResources: " .. table.concat(allRes, " • ") or "") or "")
 
     local resText = (isWin and (E.WIN .. " VICTORY") or (E.LOSE .. " DEFEAT"))
         .. "\nMode: " .. tostring(modeTitle) .. floorLine
@@ -2540,7 +3433,6 @@ SecMisc:Toggle({
 -- forward-объявления для remote-контроля (секция 13 ниже, а кнопки Settings выше)
 local notifyDiscord
 local remoteCmdLast = ""
-local hubSourceSig = ""
 
 local SecSettings = TabSettings:Section({Title = "Configuration & UI", Opened = true})
 
@@ -3005,6 +3897,27 @@ task.spawn(function()
             dbg("macro: match ended, waiting for next match")
         end
 
+        -- Play Priority: при активном приоритете матч всегда завершаем выходом в лобби,
+        -- чтобы циклический лист перешёл дальше (или на тот же режим пока playsLeft > 0)
+        local priorityActive = Config.AutoPlayPriority and priorityLoopRunning
+        if priorityActive then
+            priorityOnMatchEnd()
+            notify("Play Priority", "Match ended, returning to lobby for priority loop...", "list-ordered", 4)
+            task.spawn(function()
+                task.wait(0.8)
+                pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("leave") end)
+                task.wait(0.4)
+                if game.PlaceId ~= 8304191830 then
+                    pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
+                end
+                for _ = 1, 6 do
+                    task.wait(1.0)
+                    if game.PlaceId == 8304191830 then break end
+                    pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
+                end
+            end)
+        end
+
         task.wait(1.2)
         if Config.SendMatchResults then
             sendMatchWebhook(resultData)
@@ -3054,11 +3967,19 @@ task.spawn(function()
 
         -- Автолив в лобби Heaven's Stadium при поражении в арене (1 луз = выходим в лобби)
         local arenaDefeatAutoLeave = isArenaMatch and (not isWin) and Config.AutoLeaveArenaDefeat
+        local isClimbTitle = titleStr:lower():find("climb") ~= nil or (arenaStats and arenaStats.floor_from ~= nil and (arenaStats.floor_from or 0) > (arenaStats.floor or 0))
         if arenaDefeatAutoLeave then
             if Config.AutoNextFloor or Config.AutoReplay then
                 setArenaPending(true) -- после возврата в лобби авто-цикл заново откроет портал с новым этажом
             end
             notify("Arena", "Defeat! Floor dropped to " .. tostring(Config.ArenaFloor) .. " — leaving to Heaven's Stadium lobby...", "log-out", 4)
+            -- Свап режима: после луза в Floor Climb переключаемся на Fight
+            -- (Fight играется на max-1, а после поражения этаж и так опущен — реплеи там стабильнее). 
+            local switchedMode = false
+            if Config.ArenaMode == "Floor Climb" and Config.SwapToFightOnDefeat then
+                setArenaModeUI("Fight")
+                switchedMode = true
+            end
             task.spawn(function()
                 task.wait(0.8)
                 pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("leave") end)
@@ -3070,6 +3991,14 @@ task.spawn(function()
                     task.wait(1.0)
                     if game.PlaceId == 8304191830 then break end
                     pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
+                end
+                if switchedMode and (Config.AutoNextFloor or Config.AutoReplay) then
+                    -- возвращаемся в арену уже в Fight-режиме
+                    task.wait(1.5)
+                    if game.PlaceId == 8304191830 then
+                        setArenaPending(true)
+                        task.spawn(function() startArenaMode() end)
+                    end
                 end
             end)
         end
@@ -3157,6 +4086,9 @@ task.spawn(function()
                 end
             end
         end
+
+        -- после каждого матча проверяем, не вышла ли новая версия хаба на GitHub (арена = без телепорта)
+        scheduleHubUpdateCheck(5)
     end)
 end)
 
@@ -3228,7 +4160,7 @@ local function runRemoteCommand(cmd)
     local reply = ""
 
     if lower == "help" then
-        reply = "Commands: status, start, stop, next, leave, reload, mode X, floor N, hordes on/off, arena on/off, team, cfg key value"
+        reply = "Commands: status, start, stop, next, leave, reload, mode X, floor N, hordes on/off, arena on/off, priority on/off, team, cfg key value"
     elseif lower == "status" then
         local mode = Config.ArenaMode or "Floor Climb"
         local floor = tostring(Config.ArenaFloor or 1)
@@ -3298,6 +4230,27 @@ local function runRemoteCommand(cmd)
     elseif lower == "arena off" then
         Config.AutoArenaJoin = false; Config.PendingArenaStart = false; saveConfig()
         reply = "Arena auto-join disabled."
+    elseif lower == "priority on" then
+        local okP = priorityStart()
+        reply = okP and "Play Priority started." or "Play Priority: list is empty!"
+        saveConfig()
+        updatePriorityStatus()
+    elseif lower == "priority off" then
+        priorityStop()
+        Config.AutoPlayPriority = false
+        saveConfig()
+        reply = "Play Priority stopped."
+    elseif lower == "priority" or lower == "priority status" then
+        reply = priorityStatusText()
+    elseif lower:match("^priority add%s+(.+)$") then
+        -- Формат: priority add Mode | stage | macro | plays | MM(0/1)
+        local spec = cmd:match("^priority add%s+(.+)$")
+        local m1, s1, mk, p1, mm1 = spec:match("^%s*(.-)%s*|%s*(.-)%s*|%s*(.-)%s*|%s*(%d+)%s*|%s*(%d+)%s*$")
+        local modeName = m1 or Config.JoinMode or "Misty Village (CRD)"
+        local stageName = s1 or (RAW_JOINER_DB[modeName] and RAW_JOINER_DB[modeName][1] and RAW_JOINER_DB[modeName][1].name) or "Misty Village (Day Stage)"
+        priorityAddEntry(modeName, stageName, mk or "None", tonumber(p1) or 1, mm1 and mm1 ~= "0" and mm1 ~= "false")
+        reply = "Priority added: " .. tostring(stageName) .. " x" .. tostring(p1 or 1)
+        refreshPriorityListUI()
     elseif lower == "team" then
         pcall(updateTeamCache, true)
         local t = Config.EquippedTeamCache or {}
@@ -3345,22 +4298,7 @@ end)
 task.spawn(function()
     task.wait(8)
     while CURRENT_SESSION == getgenv().AA_Hub_Session do
-        if Config.AutoUpdateScript then
-            local ok, body = pcall(function()
-                return HttpService:GetAsync(SCRIPT_URL .. "?t=" .. tostring(os.time()), true)
-            end)
-            if ok and type(body) == "string" and #body > 100 then
-                local sig = tostring(#body) .. ":" .. (body:sub(#body - 60))
-                if hubSourceSig == "" then
-                    hubSourceSig = sig
-                elseif sig ~= hubSourceSig then
-                    dbg("auto-update: new hub version detected (" .. #body .. " bytes)")
-                    notify("Remote", "New hub version found on GitHub - updating...", "refresh-cw", 5)
-                    task.spawn(function() task.wait(1.0) reloadHubFromGit() end)
-                    break
-                end
-            end
-        end
+        checkHubUpdate()
         task.wait(60)
     end
 end)

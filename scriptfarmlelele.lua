@@ -964,8 +964,9 @@ end
 local ArenaFloorPara
 local function updateArenaFloorDisplay()
     if ArenaFloorPara and ArenaFloorPara.SetDesc then
+        local maxFloor = tonumber(Config.ArenaFloor) or 1
         pcall(function()
-            ArenaFloorPara:SetDesc("Floor: " .. tostring(Config.ArenaFloor or 1) .. " (auto: current / max available floor)")
+            ArenaFloorPara:SetDesc("Floor: " .. tostring(maxFloor) .. " (auto: current / max available) • Fight/Training floor: " .. tostring(math.max(1, maxFloor - 1)))
         end)
     end
 end
@@ -983,14 +984,20 @@ end
 
 local function getArenaPortalArgs()
     local mode = "climb"
+    local floorNum = tonumber(Config.ArenaFloor) or 1
     if Config.ArenaMode == "Survival" then
         mode = "survival"
+    elseif Config.ArenaMode == "Floor Replay" then
+        -- Fight-режим: повтор пройденного этажа (последний пройденный = max_available - 1)
+        mode = "fight"
+        floorNum = math.max(1, floorNum - 1)
     elseif Config.ArenaMode == "Training" then
         mode = "training"
-    end -- "Floor Climb" и "Floor Replay" используют climb с текущим этажом
+        floorNum = math.max(1, floorNum - 1)
+    end -- "Floor Climb" -> climb с max доступным этажом
     return {
         mode = mode,
-        floor = tonumber(Config.ArenaFloor) or 1,
+        floor = floorNum,
         difficulty = Config.ArenaDifficulty or "Normal"
     }
 end
@@ -1452,6 +1459,9 @@ PlayToggle = SecMacro:Toggle({
 -- ==========================================
 dbg("section 9.1: team viewports")
 local SecTeam = TabMacro:Section({Title = "Current Team Equipped:", Opened = true})
+-- WindUI считает секцию раскрываемой только после добавления элемента через :Paragraph/:Button и т.п.,
+-- поэтому создаём временный Paragraph, добавляем вьюпорты в Content и удаляем его.
+local teamDummyPara = SecTeam:Paragraph({Title = " ", Desc = ""})
 
 local teamViewports = {}
 local lastTeamSig = ""
@@ -1527,6 +1537,13 @@ do
 
         teamViewports[i] = { cell = cell, vp = vp, cam = cam, nameLbl = nameLbl, lvlLbl = lvlLbl }
     end
+
+    if teamDummyPara and teamDummyPara.ParagraphFrame then
+        pcall(function() teamDummyPara.ParagraphFrame:Destroy() end)
+    end
+    SecTeam.Expandable = true
+    local okOpen, errOpen = pcall(function() SecTeam:Open(true) end)
+    dbg("team section open: " .. tostring(okOpen) .. " " .. tostring(errOpen))
 end
 
 local function renderTeamViewports()
@@ -1624,18 +1641,30 @@ end)
 -- ==========================================
 dbg("section 10: Webhook tab")
 local function captureMatchScreenshot()
-    local tempName = "aa_match_result_" .. tostring(os.time()) .. ".png"
+    local baseName = "aa_match_result_" .. tostring(os.time())
+    local tempName = baseName .. ".png"
     local candidates = {
         capturescreenshot, takescreenshot, captureScreenshot, screenshot,
-        (syn and syn.screenshot), (fluxus and fluxus.screenshot)
+        takeScreenshot, CaptureScreenshot, captureScreen, getScreenshot, printscreen,
+        (syn and syn.screenshot), (fluxus and fluxus.screenshot), (fluxus and fluxus.captureScreenshot)
     }
-    local function readTemp()
-        if readfile and isfile and isfile(tempName) then
-            local ok, bytes = pcall(readfile, tempName)
-            if ok and bytes and #bytes > 100 then
-                if delfile then pcall(delfile, tempName) end
-                return bytes
+    local function readFileSafe(path)
+        if readfile and isfile then
+            local okF, exists = pcall(isfile, path)
+            if okF and exists then
+                local ok, bytes = pcall(readfile, path)
+                if ok and bytes and #bytes > 100 then
+                    return bytes
+                end
             end
+        end
+        return nil
+    end
+    local function readTemp()
+        local b = readFileSafe(tempName)
+        if b then
+            if delfile then pcall(delfile, tempName) end
+            return b
         end
         return nil
     end
@@ -1649,10 +1678,40 @@ local function captureMatchScreenshot()
         end
         return readTemp()
     end
+    local function listAll()
+        local out = {}
+        if listfiles and isfolder then
+            pcall(function()
+                for _, f in ipairs(listfiles("")) do
+                    table.insert(out, tostring(f))
+                end
+            end)
+        end
+        return out
+    end
+    local function findNewImageFile(before)
+        local beforeSet = {}
+        for _, p in ipairs(before) do beforeSet[p] = true end
+        for _, p in ipairs(listAll()) do
+            if not beforeSet[p] then
+                local low = p:lower()
+                if low:find("%.png$") or low:find("%.jpg$") or low:find("%.jpeg$") or low:find("screenshot") then
+                    local b = readFileSafe(p)
+                    if b then
+                        dbg("screenshot: found new file " .. tostring(p) .. " (" .. tostring(#b) .. " bytes)")
+                        return b
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
     local tried = {}
     for _, fn in ipairs(candidates) do
         if type(fn) == "function" and not tried[tostring(fn)] then
             tried[tostring(fn)] = true
+            local beforeList = listAll()
             local ok, res = pcall(fn, tempName)
             dbg("screenshot: try " .. tostring(fn) .. " -> ok=" .. tostring(ok) .. " type=" .. typeof(res))
             local b = waitTemp(1.2)
@@ -1669,7 +1728,7 @@ local function captureMatchScreenshot()
                     return res.Content
                 end
             end
-            -- некоторые экзекьюторы делают скрин только без аргументов (возвращают байты/путь)
+            -- некоторые экзекьюторы делают скрин только без аргументов (возвращают байты/путь или пишут свой файл)
             local ok2, res2 = pcall(fn)
             local b2 = waitTemp(0.6)
             if b2 then
@@ -1680,16 +1739,23 @@ local function captureMatchScreenshot()
                 dbg("screenshot: captured via return (no-arg), " .. tostring(#res2) .. " bytes")
                 return res2
             end
-            if ok2 and type(res2) == "string" and readfile then
-                local okR, bytes = pcall(readfile, res2)
-                if okR and bytes and #bytes > 100 then
+            if ok2 and type(res2) == "string" then
+                local bytes = readFileSafe(res2)
+                if bytes then
                     dbg("screenshot: captured via return path: " .. tostring(res2))
                     return bytes
                 end
             end
+            local b3 = findNewImageFile(beforeList)
+            if b3 then return b3 end
         end
     end
-    dbg("screenshot: FAILED — no capture function or empty result")
+    dbg("screenshot: FAILED — no capture function or empty result. Functions: capturescreenshot=" .. tostring(capturescreenshot ~= nil)
+        .. " takescreenshot=" .. tostring(takescreenshot ~= nil)
+        .. " captureScreenshot=" .. tostring(captureScreenshot ~= nil)
+        .. " screenshot=" .. tostring(screenshot ~= nil)
+        .. " syn=" .. tostring(syn ~= nil)
+        .. " fluxus=" .. tostring(fluxus ~= nil))
     return nil
 end
 
@@ -1764,7 +1830,6 @@ local function scanOverheadLevel()
         if d:IsA("BillboardGui") then addGui(d, "PlayerGui") end
     end
 
-    local fallbackNum = nil
     for _, bg in ipairs(candidates) do
         for k, v in pairs(bg:GetAttributes()) do
             local kl = tostring(k):lower()
@@ -1782,17 +1847,17 @@ local function scanOverheadLevel()
             elseif d:IsA("TextLabel") or d:IsA("TextButton") then
                 local t = tostring(d.Text or "")
                 local s = t:lower()
+                -- оверхед AA: TextLabel "Level" = "51", TextLabel "LevelText" = "Lvl"
+                if d.Name == "Level" and s:match("^%s*%d+%s*$") then
+                    return tonumber(s), "overhead Level label"
+                end
                 if s:find("lv%.?%s*%d") or s:find("lvl") or s:find("level") then
                     local n = parseLevelText(t)
                     if n then return n, "billboard text '" .. t .. "'" end
-                elseif not fallbackNum then
-                    local only = s:match("^%s*(%d+)%s*$")
-                    if only and #only <= 4 then fallbackNum = tonumber(only) end
                 end
             end
         end
     end
-    if fallbackNum then return fallbackNum, "billboard numeric label" end
     return nil
 end
 
@@ -1823,7 +1888,7 @@ end
 
 local function getPlayerLevelInfo()
     local st = LocalPlayer:FindFirstChild("_stats")
-    local level, xp, rebirth = nil, nil, nil
+    local level, xp, rebirth, intoXp, needXp = nil, nil, nil, nil, nil
     if st then
         local xpVal = st:FindFirstChild("player_xp")
         if xpVal then xp = tonumber(xpVal.Value) end
@@ -1834,6 +1899,22 @@ local function getPlayerLevelInfo()
             if v and tonumber(v.Value) then level = tonumber(v.Value) break end
         end
     end
+
+    -- Формула уровня AA (проверена по дампу: lvl 50 -> 299/443 при xp 13431.67; lvl 51 -> 183/450 при xp 13758.33):
+    --   нужно XP на переход L -> L+1: 100 + 7 * (L - 1)
+    --   суммарно до уровня N: 100*(N-1) + 7*(N-1)*(N-2)/2
+    if xp then
+        local lvl = 1
+        local remaining = xp
+        local req = 100
+        while remaining >= req and lvl < 100000 do
+            remaining = remaining - req
+            lvl = lvl + 1
+            req = req + 7
+        end
+        level, intoXp, needXp = lvl, remaining, req
+    end
+
     if not level then
         level = getgenv().AA_PlayerLevel
     end
@@ -1853,7 +1934,7 @@ local function getPlayerLevelInfo()
     if level then
         getgenv().AA_PlayerLevel = tonumber(level)
     end
-    return level, xp, rebirth
+    return level, xp, rebirth, intoXp, needXp
 end
 
 -- Кэшируем уровень с оверхед-GUI сразу при загрузке (пока бустер FPS / Hide Name его не отключили)
@@ -2066,12 +2147,15 @@ local function sendMatchWebhook(resultData, isTest)
     if #rewardText > 1000 then rewardText = rewardText:sub(1, 1000) .. "..." end
 
     -- Игрок: имя, уровень, XP, винрейт
-    local lvl, xp, rebirth = getPlayerLevelInfo()
+    local lvl, xp, rebirth, intoXp, needXp = getPlayerLevelInfo()
     local lvlStr = lvl and fmtInt(lvl) or "n/a"
+    if intoXp and needXp then
+        lvlStr = lvlStr .. " (" .. tostring(math.floor(intoXp)) .. " / " .. tostring(math.floor(needXp)) .. " XP)"
+    end
     local playerText = E.USER .. " " .. LocalPlayer.Name .. " (@" .. LocalPlayer.DisplayName .. ")\n"
         .. "Level: " .. lvlStr
         .. ((rebirth and rebirth > 0) and (" | Rebirth: " .. fmtInt(rebirth)) or "") .. "\n"
-        .. "XP: " .. (xp and fmtInt(xp) or "?") .. "\n"
+        .. "XP: " .. (xp and fmtInt(xp) or "?") .. " total\n"
         .. "Winrate: " .. string.format("%.1f%%", winrate) .. " (" .. tostring(wins) .. "W / " .. tostring(losses) .. "L / " .. tostring(totalGames) .. " games)\n"
         .. "Balance: " .. E.GEMS .. " " .. gems .. " | " .. E.GOLD .. " " .. gold .. " | " .. E.TROPHY .. " " .. trophies
         .. "\n" .. E.CANDY .. " " .. candies .. " | " .. E.PEARL .. " " .. pearls .. " | Legacy: " .. legacy
@@ -2162,6 +2246,7 @@ local function sendMatchWebhook(resultData, isTest)
             dbg("webhook json: status=" .. tostring(res and res.StatusCode) .. " body=" .. tostring(res and res.Body and tostring(res.Body):sub(0, 200)))
         end
     end)
+    return imgBytes
 end
 
 local SecWebhook = TabWebhook:Section({
@@ -2210,8 +2295,12 @@ SecWebhook:Button({
             notify("Webhook", "Enter Discord Webhook URL first!", "triangle-alert", 3)
             return
         end
-        sendMatchWebhook({victory = true, wave = 50, title = "TEST"}, true)
-        notify("Webhook", "Test embed + screenshot sent!", "sparkles", 3)
+        local testImg = sendMatchWebhook({victory = true, wave = 50, title = "TEST"}, true)
+        if testImg then
+            notify("Webhook", "Test embed + screenshot sent!", "sparkles", 3)
+        else
+            notify("Webhook", "Test embed sent WITHOUT screenshot (see console [Chasi-DEBUG] screenshot)", "triangle-alert", 5)
+        end
     end
 })
 -- ==========================================
@@ -2716,11 +2805,17 @@ task.spawn(function()
         local titleStr = (type(resultData) == "table" and tostring(resultData.title or "")) or ""
         local isArenaMatch = (type(arenaStats) == "table" and (arenaStats.floor_from ~= nil or arenaStats.floor ~= nil))
             or titleStr:lower():find("climb") ~= nil
+            or titleStr:lower():find("fight") ~= nil
+            or titleStr:lower():find("training") ~= nil
             or ((Config.InArenaRun or getgenv().AA_InArenaRun) and game.PlaceId ~= 8304191830)
-        local isRepeatMode = (Config.ArenaMode == "Floor Replay" or Config.ArenaMode == "Training")
+        -- "Fight: Floor N" (mode="fight") — повтор пройденного этажа: replay перезапускает ТОТ ЖЕ этаж.
+        -- "Climb: Floor N" (mode="climb") — replay запускает СЛЕДУЮЩИЙ этаж.
+        -- "Training: Floor N" (mode="training") — отдельный тренинг.
+        local isFightMatch = isArenaMatch and (titleStr:lower():find("fight") ~= nil or (Config.ArenaMode == "Floor Replay" and titleStr:lower():find("training") == nil and titleStr:lower():find("climb") == nil))
+        local isTrainingMatch = isArenaMatch and (titleStr:lower():find("training") ~= nil or (Config.ArenaMode == "Training" and titleStr:lower():find("fight") == nil))
 
         local function leaveAndRepeatArena()
-            -- повтор того же этажа: выходим в лобби, авто-цикл заново откроет портал на этот же этаж
+            -- выход в лобби: авто-цикл заново откроет портал на нужный этаж
             setArenaPending(true)
             task.wait(0.4)
             pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("leave") end)
@@ -2737,13 +2832,12 @@ task.spawn(function()
         end
 
         if isArenaMatch then
-            -- Сервер сам присылает этажи в arena_stats: floor_from — пройденный, floor — следующий.
+            -- arena_stats.floor = актуальный max доступный этаж ПОСЛЕ матча:
+            --   победа в Climb: floor_from=2, floor=3 (открыт следующий)
+            --   победа/поражение в Fight: floor_from=6, floor=5 (поражение опускает на этаж ниже)
             local floorFrom = tonumber(arenaStats and arenaStats.floor_from) or tonumber(arenaStats and arenaStats.match_floor) or tonumber(Config.ArenaFloor) or 1
-            local floorNext = tonumber(arenaStats and arenaStats.floor) or (floorFrom + 1)
-            local newFloor = floorFrom
-            if isWin and not isRepeatMode then
-                newFloor = floorNext
-            end
+            local floorAfter = tonumber(arenaStats and arenaStats.floor)
+            local newFloor = floorAfter or (isWin and (floorFrom + 1) or floorFrom)
             if Config.ArenaFloor ~= newFloor then
                 Config.ArenaFloor = newFloor
                 saveConfig()
@@ -2752,24 +2846,29 @@ task.spawn(function()
         end
 
         if Config.AutoNextFloor and isArenaMatch then
-            if isRepeatMode then
-                notify("Auto Next Floor", "Repeating Floor " .. tostring(Config.ArenaFloor) .. " (" .. tostring(Config.ArenaMode) .. ")", "rotate-ccw", 4)
-                leaveAndRepeatArena()
-            else
-                -- Floor Climb: set_game_finished_vote("replay") запускает СЛЕДУЮЩИЙ этаж в этом же матче
-                -- (match_rematch_started -> _heavens_arena_floor = floor+1). В лобби уходить не нужно.
-                if isWin then
-                    notify("Auto Next Floor", "Floor cleared! Starting Floor " .. tostring(Config.ArenaFloor), "chevrons-up", 4)
-                else
-                    notify("Auto Next Floor", "Defeat - retrying Floor " .. tostring(Config.ArenaFloor), "rotate-ccw", 4)
-                end
-                local okV, resV = pcall(function()
-                    return Endpoints["set_game_finished_vote"]:InvokeServer("replay")
-                end)
-                dbg("arena next floor vote: " .. tostring(okV) .. " / " .. tostring(resV))
-                if not okV or resV == false then
+            if isWin then
+                if isTrainingMatch then
+                    notify("Auto Next Floor", "Training finished - repeating Training (Floor " .. tostring(math.max(1, Config.ArenaFloor - 1)) .. ")", "rotate-ccw", 4)
                     leaveAndRepeatArena()
+                else
+                    if isFightMatch then
+                        notify("Auto Next Floor", "Fight Floor " .. tostring(math.max(1, Config.ArenaFloor - 1)) .. " cleared! Restarting same Fight floor...", "rotate-ccw", 4)
+                    else
+                        notify("Auto Next Floor", "Floor cleared! Starting Floor " .. tostring(Config.ArenaFloor), "chevrons-up", 4)
+                    end
+                    local okV, resV = pcall(function()
+                        return Endpoints["set_game_finished_vote"]:InvokeServer("replay")
+                    end)
+                    dbg("arena next floor vote: " .. tostring(okV) .. " / " .. tostring(resV))
+                    if not okV or resV == false then
+                        leaveAndRepeatArena()
+                    end
                 end
+            else
+                -- Поражение: replay недоступен (сервер отвечает false и сам возвращает в лобби через ~7с).
+                -- Max доступный этаж уже опущен на 1 (arena_stats.floor).
+                notify("Auto Next Floor", "Defeat! Floor dropped to " .. tostring(Config.ArenaFloor) .. " - returning to lobby...", "skull", 4)
+                setArenaPending(true)
             end
         elseif Config.AutoNext and not isArenaMatch then
             -- Обычные (story/raid) матчи: "next_story" -> следующий акт/этап через match_rematch_started
@@ -2798,9 +2897,23 @@ task.spawn(function()
                 pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
             end
         elseif Config.AutoReplay then
-            if isArenaMatch and isRepeatMode then
-                notify("Auto Replay", "Repeating Floor " .. tostring(Config.ArenaFloor) .. " (" .. tostring(Config.ArenaMode) .. ")", "rotate-ccw", 4)
-                leaveAndRepeatArena()
+            if isArenaMatch then
+                if isTrainingMatch and isWin then
+                    notify("Auto Replay", "Repeating Training (Floor " .. tostring(math.max(1, Config.ArenaFloor - 1)) .. ")", "rotate-ccw", 4)
+                    leaveAndRepeatArena()
+                elseif isWin then
+                    notify("Auto Replay", (isFightMatch and "Restarting Fight Floor " or "Next floor! Starting Floor ") .. tostring(isFightMatch and math.max(1, Config.ArenaFloor - 1) or Config.ArenaFloor), "rotate-ccw", 4)
+                    local okV, resV = pcall(function()
+                        return Endpoints["set_game_finished_vote"]:InvokeServer("replay")
+                    end)
+                    dbg("arena auto replay vote: " .. tostring(okV) .. " / " .. tostring(resV))
+                    if not okV or resV == false then
+                        leaveAndRepeatArena()
+                    end
+                else
+                    notify("Auto Replay", "Defeat! Floor dropped to " .. tostring(Config.ArenaFloor) .. " - returning to lobby...", "skull", 4)
+                    setArenaPending(true)
+                end
             else
                 notify("Match Finished", "Auto Replay triggered", "rotate-ccw", 3)
                 pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("replay") end)

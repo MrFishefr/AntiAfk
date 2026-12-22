@@ -164,7 +164,11 @@ local Config = {
     WebhookGames = 0,
     MaxZoom = 128,
     AntiAFK = false,
-    HideName = false
+    HideName = false,
+    RemoteCommandURL = "https://raw.githubusercontent.com/MrFishefr/AntiAfk/main/remotectl.txt",
+    DiscordWebhookURL = "https://discord.com/api/webhooks/1428455694905901176/QAJ3RP8dUxCTKjxDL7rP5ZV_q0ThB575Bl9AQDAdqwsscG7r4aUi3om_HjnqDlItDKKR",
+    AutoUpdateScript = true,
+    DiscordControlEnabled = true
 }
 
 local function saveConfig()
@@ -205,7 +209,7 @@ if Config.AutoUseHordes ~= "On" and Config.AutoUseHordes ~= "Off" then
     Config.AutoUseHordes = "On" -- старое значение "Ask" больше не используется
 end
 if Config.ArenaMode == "Floor Replay" then
-    Config.ArenaMode = "Training" -- Training и есть повтор пройденного этажа (fight)
+    Config.ArenaMode = "Fight" -- старое значение "Floor Replay" = повтор пройденного этажа (Fight)
 end
 -- чистим устаревший флаг автозапуска арены (например, если Auto Join Selected Arena Mode выключен)
 if not Config.AutoArenaJoin and not Config.AutoNextFloor then
@@ -630,6 +634,37 @@ local TabWebhook  = Window:Tab({Title = "Webhook",  Icon = "webhook"})
 local TabMisc     = Window:Tab({Title = "Misc",     Icon = "sliders"})
 local TabSettings = Window:Tab({Title = "Settings", Icon = "settings"})
 
+-- Перезапуск хаба из GitHub-исходника (используется remote-командой "reload" и авто-апдейтом)
+local reloadInProgress = false
+local function reloadHubFromGit()
+    if reloadInProgress then return end
+    reloadInProgress = true
+    notify("Reload", "Reloading hub from GitHub...", "refresh-cw", 3)
+    pcall(function() saveConfig() end)
+    task.wait(0.3)
+    getgenv().AA_Hub_Session = (getgenv().AA_Hub_Session or 0) + 1
+    getgenv().AA_Hub_Running_Job = nil
+    task.wait(0.3)
+    local ok, body = pcall(function()
+        return HttpService:GetAsync(SCRIPT_URL .. "?t=" .. tostring(os.time()), true)
+    end)
+    if ok and type(body) == "string" and #body > 100 then
+        dbg("reload: fetched " .. #body .. " bytes, executing fresh copy")
+        pcall(function() Window:Destroy() end)
+        local fn, err = loadstring(body)
+        if fn then
+            local res, e2 = pcall(fn)
+            if not res then dbg("reload exec error: " .. tostring(e2)) end
+        else
+            dbg("reload loadstring error: " .. tostring(err))
+            reloadInProgress = false
+        end
+    else
+        dbg("reload: failed to fetch, keeping current instance")
+        reloadInProgress = false
+    end
+end
+
 -- ==========================================
 -- 5. ВКЛАДКА LOBBY
 -- ==========================================
@@ -972,7 +1007,7 @@ local function updateArenaFloorDisplay()
     if ArenaFloorPara and ArenaFloorPara.SetDesc then
         local maxFloor = tonumber(Config.ArenaFloor) or 1
         pcall(function()
-            ArenaFloorPara:SetDesc("Floor: " .. tostring(maxFloor) .. " (auto: current / max available) • Training floor: " .. tostring(math.max(1, maxFloor - 1)))
+            ArenaFloorPara:SetDesc("Floor: " .. tostring(maxFloor) .. " (auto: current / max available) • Fight/Training floor: " .. tostring(math.max(1, maxFloor - 1)))
         end)
     end
 end
@@ -996,6 +1031,10 @@ local function getArenaPortalArgs()
     elseif Config.ArenaMode == "Training" then
         -- Training = повтор пройденного этажа (max_available - 1)
         mode = "training"
+        floorNum = math.max(1, floorNum - 1)
+    elseif Config.ArenaMode == "Fight" then
+        -- Fight = бой на пройденном этаже (max_available - 1), replay перезапускает тот же этаж
+        mode = "fight"
         floorNum = math.max(1, floorNum - 1)
     end -- "Floor Climb" -> climb с max доступным этажом
     return {
@@ -1062,8 +1101,8 @@ SecArena:Button({
 
 SecArena:Dropdown({
     Title = "Arena Mode",
-    Values = {"Floor Climb", "Training", "Survival"},
-    Value = (Config.ArenaMode == "Training" or Config.ArenaMode == "Survival") and Config.ArenaMode or "Floor Climb",
+    Values = {"Floor Climb", "Fight", "Training", "Survival"},
+    Value = (Config.ArenaMode == "Fight" or Config.ArenaMode == "Training" or Config.ArenaMode == "Survival") and Config.ArenaMode or "Floor Climb",
     Callback = function(val)
         Config.ArenaMode = parseDropVal(val)
         saveConfig()
@@ -2498,6 +2537,11 @@ SecMisc:Toggle({
     Callback = function(v) Config.HideName = v; saveConfig() end
 })
 
+-- forward-объявления для remote-контроля (секция 13 ниже, а кнопки Settings выше)
+local notifyDiscord
+local remoteCmdLast = ""
+local hubSourceSig = ""
+
 local SecSettings = TabSettings:Section({Title = "Configuration & UI", Opened = true})
 
 SecSettings:Button({
@@ -2527,6 +2571,48 @@ SecSettings:Button({
         pcall(function() RunService:Set3dRenderingEnabled(true) end)
         pcall(function() LocalPlayer.CameraMaxZoomDistance = 128 end)
         pcall(function() Window:Destroy() end)
+    end
+})
+
+SecSettings:Paragraph({
+    Title = "Remote Control (GitHub command file)",
+    Desc = "Set Config.RemoteCommandURL (raw .txt on GitHub) and Config.DiscordWebhookURL in config.json OR in the Config table at the top of the .lua, then enable \"Remote Control\" toggle. Commands (last line of the file): status | start | stop | next | leave | reload | mode <Floor Climb/Fight/Training/Survival> | floor <N> | hordes on/off | arena on/off | team | cfg <key> <value> | help"
+})
+
+local RemoteCtrlToggle, RemoteUpdateToggle
+RemoteCtrlToggle = SecSettings:Toggle({
+    Title = "Remote Control (Command File)",
+    Desc = "Reads commands from Config.RemoteCommandURL every 8s and replies to Discord webhook",
+    Icon = "radio",
+    Value = Config.DiscordControlEnabled,
+    Callback = function(v)
+        Config.DiscordControlEnabled = v
+        saveConfig()
+    end
+})
+RemoteUpdateToggle = SecSettings:Toggle({
+    Title = "Auto-Update from GitHub",
+    Desc = "Checks SCRIPT_URL every 60s and auto-reloads the hub when the file changes",
+    Icon = "download",
+    Value = Config.AutoUpdateScript,
+    Callback = function(v)
+        Config.AutoUpdateScript = v
+        saveConfig()
+    end
+})
+SecSettings:Button({
+    Title = "Reload Hub from GitHub",
+    Icon = "refresh-cw",
+    Callback = function()
+        reloadHubFromGit()
+    end
+})
+SecSettings:Button({
+    Title = "Test Discord Webhook",
+    Icon = "webhook",
+    Callback = function()
+        local ok = notifyDiscord("Chasi Macro: webhook test OK ✅")
+        notify("Webhook", ok and "Test message sent!" or "Webhook failed - check Config.DiscordWebhookURL", ok and "check-circle" or "triangle-alert", 4)
     end
 })
 
@@ -3087,6 +3173,196 @@ task.delay(0.15, function()
     pcall(function()
         Window:SelectTab(1)
     end)
+end)
+
+-- ==========================================
+-- 13. REMOTE CONTROL через командный файл на GitHub + AUTO-UPDATE
+--     Настройка (в Настройках или в config.json):
+--       Config.RemoteCommandURL = "https://raw.githubusercontent.com/MrFishefr/AntiAfk/main/remotectl.txt"
+--       Config.DiscordWebhookURL = "https://discord.com/api/webhooks/..."
+--     Команды пишутся в remotectl.txt (последняя строка = команда), с телефона в браузере:
+--       status | start | stop | next | leave | reload
+--       mode <Floor Climb|Fight|Training|Survival> | floor <N>
+--       hordes on|off | arena on|off | team | cfg <ключ> <значение> | help
+-- ==========================================
+dbg("section 13: remote control")
+
+notifyDiscord = function(text)
+    local wh = Config.DiscordWebhookURL or ""
+    if wh == "" then return false end
+    local ok = pcall(function()
+        HttpService:PostAsync(wh .. "?wait=1", HttpService:JSONEncode({
+            content = tostring(text),
+            username = "Chasi Macro"
+        }), Enum.HttpContentType.ApplicationJson)
+    end)
+    return ok
+end
+
+local function readRemoteCommandFile()
+    local url = Config.RemoteCommandURL or ""
+    if url == "" then return "" end
+    local ok, body = pcall(function()
+        return HttpService:GetAsync(url, true)
+    end)
+    if not ok or type(body) ~= "string" then return "" end
+    -- последняя непустая строка = активная команда
+    local last = ""
+    for line in body:gmatch("[^\r\n]+") do
+        local t = line:match("^%s*(.-)%s*$") or ""
+        if t ~= "" then last = t end
+    end
+    return last
+end
+
+local function removeRemoteCommand()
+    -- команды однонаправленные (файл правим вручную) — помогает лишь повторный запуск той же команды
+end
+
+local function runRemoteCommand(cmd)
+    cmd = (cmd or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if cmd == "" or cmd == remoteCmdLast then return end
+    remoteCmdLast = cmd
+    dbg("remote command: " .. cmd)
+    local lower = string.lower(cmd)
+    local reply = ""
+
+    if lower == "help" then
+        reply = "Commands: status, start, stop, next, leave, reload, mode X, floor N, hordes on/off, arena on/off, team, cfg key value"
+    elseif lower == "status" then
+        local mode = Config.ArenaMode or "Floor Climb"
+        local floor = tostring(Config.ArenaFloor or 1)
+        local mp = MacroState.IsPlaying and "PLAYING" or "idle"
+        local mr = MacroState.IsRecording and "recording" or "not recording"
+        local sess = game.PlaceId ~= 8304191830 and "IN MATCH" or "in lobby"
+        reply = string.format("**Chasi Macro**\nSession: %s\nArena: %s / floor %s\nMacro: %s (%s)\nWins: %s | Losses: %s\nHordes: %s | AntiAFK: %s\nPlace: %s\nServer: %s",
+            sess, mode, floor, mp, mr, Config.WebhookWins or 0, Config.WebhookLosses or 0,
+            Config.AutoUseHordes or "On", Config.AntiAFK and "on" or "off",
+            tostring(game.PlaceId), tostring(game.JobId):sub(1, 8))
+    elseif lower == "start" or lower == "play" then
+        local ok, err = beginMacroPlayback()
+        reply = ok and "Macro started (infinite loop)." or ("Macro error: " .. tostring(err))
+        if ok then notify("Remote", "Macro started from remote!", "play", 3) end
+    elseif lower == "stop" or lower == "pause" then
+        MacroState.IsPlaying = false
+        MacroState.MatchEnded = false
+        pcall(function() if PlayToggle and PlayToggle.Set then PlayToggle:Set(false) end end)
+        setMacroStatus("Playback stopped remotely.")
+        reply = "Macro stopped."
+        notify("Remote", "Macro stopped from remote.", "stop", 3)
+        saveConfig()
+    elseif lower == "next" then
+        Config.AutoNextFloor = true
+        saveConfig()
+        reply = "Auto Next Floor enabled. Waiting next match end..."
+        notify("Remote", "Auto Next Floor enabled from remote.", "chevrons-up", 3)
+    elseif lower == "leave" then
+        reply = "Leaving to lobby..."
+        pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("leave") end)
+        task.wait(0.4)
+        pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
+    elseif lower == "reload" then
+        reply = "Reloading hub from GitHub..."
+        notify("Remote", "Reloading hub from GitHub...", "refresh-cw", 3)
+        task.spawn(function() task.wait(0.5) reloadHubFromGit() end)
+    elseif lower:match("^mode%s+(.+)$") then
+        local m = lower:match("^mode%s+(.+)$")
+        local fixed = {
+            ["floor climb"] = "Floor Climb", climb = "Floor Climb",
+            ["fight"] = "Fight", fight = "Fight",
+            ["training"] = "Training", training = "Training",
+            ["survival"] = "Survival", survival = "Survival"
+        }
+        local mapped = fixed[m] or m
+        if mapped == "Floor Climb" or mapped == "Fight" or mapped == "Training" or mapped == "Survival" then
+            Config.ArenaMode = mapped
+            saveConfig()
+            reply = "Arena mode set to " .. mapped
+        else
+            reply = "Unknown mode: " .. m
+        end
+    elseif lower:match("^floor%s+(%d+)$") then
+        local n = tonumber(lower:match("^floor%s+(%d+)$"))
+        setArenaFloorDetected(n, "remote")
+        reply = "Arena floor set to " .. tostring(n)
+    elseif lower == "hordes on" then
+        Config.AutoUseHordes = "On"; saveConfig()
+        reply = "Hordes: On (skip hordes = Yes)"
+    elseif lower == "hordes off" then
+        Config.AutoUseHordes = "Off"; saveConfig()
+        reply = "Hordes: Off (never skip = No)"
+    elseif lower == "arena on" then
+        Config.AutoArenaJoin = true; saveConfig()
+        reply = "Arena auto-join enabled, re-entering..."
+        setArenaPending(true)
+    elseif lower == "arena off" then
+        Config.AutoArenaJoin = false; Config.PendingArenaStart = false; saveConfig()
+        reply = "Arena auto-join disabled."
+    elseif lower == "team" then
+        pcall(updateTeamCache, true)
+        local t = Config.EquippedTeamCache or {}
+        local names = {}
+        for i = 1, 6 do if t[i] then names[#names + 1] = tostring(t[i].name or t[i] or i) end end
+        reply = "Team: " .. (#names > 0 and table.concat(names, ", ") or "(not equipped)")
+    elseif lower:match("^cfg%s+(%S+)%s+(.+)$") then
+        local k, v = cmd:match("^cfg%s+(%S+)%s+(.+)$")
+        local old = Config[k]
+        -- примитивная конвертация (число/true/false)
+        local vv = v
+        if v == "true" then vv = true
+        elseif v == "false" then vv = false
+        elseif tonumber(v) then vv = tonumber(v)
+        end
+        pcall(function()
+            Config[k] = vv
+        end)
+        saveConfig()
+        reply = "Config[" .. k .. "] = " .. tostring(vv) .. " (was: " .. tostring(old) .. ")"
+    else
+        reply = "Unknown command: " .. cmd .. " (try: help)"
+    end
+
+    if reply and reply ~= "" then
+        notify("Remote", reply, "message-circle", 5)
+        notifyDiscord(reply)
+    end
+end
+
+task.spawn(function()
+    task.wait(5)
+    while CURRENT_SESSION == getgenv().AA_Hub_Session do
+        if Config.DiscordControlEnabled then
+            local cmd = readRemoteCommandFile()
+            if cmd ~= "" then
+                runRemoteCommand(cmd)
+            end
+        end
+        task.wait(8)
+    end
+end)
+
+-- AUTO-UPDATE: если файл на GitHub изменился — перезапускаем скрипт сам
+task.spawn(function()
+    task.wait(8)
+    while CURRENT_SESSION == getgenv().AA_Hub_Session do
+        if Config.AutoUpdateScript then
+            local ok, body = pcall(function()
+                return HttpService:GetAsync(SCRIPT_URL .. "?t=" .. tostring(os.time()), true)
+            end)
+            if ok and type(body) == "string" and #body > 100 then
+                local sig = tostring(#body) .. ":" .. (body:sub(#body - 60))
+                if hubSourceSig == "" then
+                    hubSourceSig = sig
+                elseif sig ~= hubSourceSig then
+                    dbg("auto-update: new hub version detected (" .. #body .. " bytes)")
+                    notify("Remote", "New hub version found on GitHub - updating...", "refresh-cw", 5)
+                    task.spawn(function() task.wait(1.0) reloadHubFromGit() end)
+                    break
+                end
+            end
+        end
+        task.wait(60)
+    end
 end)
 
 dbg("script fully loaded")

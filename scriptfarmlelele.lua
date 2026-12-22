@@ -1139,6 +1139,53 @@ local function setArenaFloorDetected(n, source)
     end
 end
 
+-- Активный скан максимального открытого этажа игрока.
+-- Работает даже из лобби (PlaceId 8304191830): get_arena_floor_modifiers() возвращает
+-- массив [1..N], где N = макс этаж (подтверждено дампами: у игрока с max 5 -> 5 записей, с max 6 -> 6).
+local function scanArenaFloor(rescan)
+    if not Endpoints then return end
+    -- 1) основной источник: get_arena_floor_modifiers
+    local ok1, res1 = safeInvoke("get_arena_floor_modifiers")
+    if ok1 and type(res1) == "table" then
+        local maxId = 0
+        for k, v in pairs(res1) do
+            local n = tonumber(k)
+            if n and n > maxId then maxId = n end
+        end
+        if maxId > 1 then
+            setArenaFloorDetected(maxId, "scan:get_arena_floor_modifiers")
+            return maxId
+        end
+    end
+    -- 2) фолбэк: рекурсивный обход get_arena_tv_board / get_arena_auto
+    local function findFloorKey(tbl, depth)
+        depth = depth or 0
+        if type(tbl) ~= "table" or depth > 4 then return nil end
+        for _, k in ipairs({"f", "floor", "max_floor", "best_floor", "current_floor", "floor_max", "highest_floor", "floor_count"}) do
+            local v = tbl[k]
+            if type(v) == "number" and v > 0 then return v end
+        end
+        for _, v in pairs(tbl) do
+            if type(v) == "table" then
+                local r = findFloorKey(v, depth + 1)
+                if r then return r end
+            end
+        end
+        return nil
+    end
+    for _, name in ipairs({ "get_arena_tv_board", "get_arena_auto", "get_arena_saved_boost" }) do
+        local okS, rS = safeInvoke(name)
+        if okS and type(rS) == "table" then
+            local f = findFloorKey(rS)
+            if f then
+                setArenaFloorDetected(f, "scan:" .. name)
+                return f
+            end
+        end
+    end
+    return nil
+end
+
 local function getArenaPortalArgs()
     local mode = "climb"
     local floorNum = tonumber(Config.ArenaFloor) or 1
@@ -1243,7 +1290,23 @@ ArenaFloorPara = SecArena:Paragraph({
     Desc = "Floor: " .. tostring(Config.ArenaFloor or 1) .. " (auto: current / max available floor)"
 })
 
--- Авто-определение текущего/максимального доступного этажа игрока (вписывать вручную нельзя)
+SecArena:Button({
+    Title = "Rescan Arena Floor",
+    Desc = "Rebuilds max floor from get_arena_floor_modifiers (fixes floor=1 after config reset)",
+    Icon = "search",
+    Callback = function()
+        local f = scanArenaFloor(true)
+        if f then
+            notify("Heaven's Stadium", "Max floor scanned: " .. tostring(f), "check-circle", 3)
+        else
+            notify("Heaven's Stadium", "Scan failed — make sure you're in a Heaven's Stadium lobby/job", "triangle-alert", 4)
+        end
+    end
+})
+
+-- Авто-определение текущего/максимального доступного этажа игрока (вписывать вручную нельзя).
+-- Подписываемся на сердца события + активно сканим (работает даже из лобби благодаря get_arena_floor_modifiers),
+-- чтобы после сброса config.json (ArenaFloor=1) этаж восстанавливался автоматически.
 task.spawn(function()
     local changedEv = ServerEvents:WaitForChild("heavens_arena_changed", 20)
     if changedEv then
@@ -1253,44 +1316,33 @@ task.spawn(function()
             if f then setArenaFloorDetected(f, "heavens_arena_changed") end
         end)
     end
-    local loc = getArenaLocation()
-    local waitedLoc = 0
-    while loc == nil and waitedLoc < 10 do
-        task.wait(0.5)
-        waitedLoc = waitedLoc + 0.5
-        loc = getArenaLocation()
-    end
-    if loc == "arena" then
-        local function scanFloor(tbl, depth)
-            depth = depth or 0
-            if type(tbl) ~= "table" or depth > 3 then return nil end
-            for _, k in ipairs({"f", "floor", "max_floor", "best_floor", "current_floor", "floor_max"}) do
-                local v = tbl[k]
-                if type(v) == "number" and v > 0 then return v end
+
+    -- первый активный скан через несколько секунд после старта (из лобби тоже работает)
+    local function rescanUntilGood()
+        local attempts = 0
+        while CURRENT_SESSION == getgenv().AA_Hub_Session and attempts < 12 do
+            attempts = attempts + 1
+            local f = scanArenaFloor(true)
+            if f or ((tonumber(Config.ArenaFloor) or 1) > 1) then
+                -- этаж уже известен/найден
+                dbg("arena floor ok: " .. tostring(Config.ArenaFloor) .. " (attempt " .. attempts .. ")")
+                return
             end
-            for _, v in pairs(tbl) do
-                if type(v) == "table" then
-                    local r = scanFloor(v, depth + 1)
-                    if r then return r end
-                end
-            end
-            return nil
-        end
-        task.wait(1)
-        for _, name in ipairs({"get_arena_tv_board", "get_arena_auto"}) do
-            local ok, res = pcall(function()
-                local rem = Endpoints:FindFirstChild(name)
-                if rem then return rem:InvokeServer() end
-            end)
-            if ok then
-                local f = scanFloor(res)
-                if f then
-                    setArenaFloorDetected(f, name)
-                    break
-                end
-            end
+            task.wait(5)
         end
     end
+    task.spawn(rescanUntilGood)
+
+    -- периодический скан каждые 60с, пока этаж не определится (после сброса конфига)
+    task.spawn(function()
+        task.wait(60)
+        while CURRENT_SESSION == getgenv().AA_Hub_Session do
+            if (tonumber(Config.ArenaFloor) or 1) <= 1 then
+                scanArenaFloor(true)
+            end
+            task.wait(120)
+        end
+    end)
 end)
 
 SecArena:Dropdown({
@@ -2647,11 +2699,56 @@ dbg("section 10: Webhook tab")
 local function captureMatchScreenshot()
     local baseName = "aa_match_result_" .. tostring(os.time())
     local tempName = baseName .. ".png"
-    local candidates = {
-        capturescreenshot, takescreenshot, captureScreenshot, screenshot,
-        takeScreenshot, CaptureScreenshot, captureScreen, getScreenshot, printscreen,
-        (syn and syn.screenshot), (fluxus and fluxus.screenshot), (fluxus and fluxus.captureScreenshot)
+
+    -- Актуальные методы скриншотов (2024-2025):
+    --  * Solara / Xeno / Nihon / Calamari / Electron: глобальная screenshot() -> PNG-байты прямо в return (часто в getgenv)
+    --  * Wave / Fusion: метод движка (wave.screenshot() / fusion.screenshot())
+    --  * Synapse / Fluxus(legacy): (syn|fluxus).screenshot("name.png") -> пишет файл, возвращает путь или байты
+    --  * Генерируем список кандидатов на лету: глобалы + getgenv + поля движков.
+    local candidateSet = {}
+    local function reg(fn, tag)
+        if type(fn) == "function" then candidateSet[fn] = tostring(tag or "?") end
+    end
+    local engineGlobals = {
+        "screenshot", "capturescreenshot", "takescreenshot", "captureScreenshot", "takeScreenshot",
+        "CaptureScreenshot", "captureScreen", "getScreenshot", "printscreen", "ScreenShot"
     }
+    for _, n in ipairs(engineGlobals) do
+        reg(getgenv()[n], "getgenv." .. n)
+        reg(_G[n], "global." .. n)
+    end
+    -- методы на известных объектах экзекьюторов
+    for _, eng in ipairs({ syn, fluxus, krnl, solara, wave, xeno, nihon, calamari, electron, delta, swift, vape, hydra }) do
+        if eng then
+            for _, n in ipairs(engineGlobals) do
+                reg(eng[n], "engine." .. n)
+            end
+        end
+    end
+    -- движки, лежащие в getgenv (Solara кладёт туда движок под своим именем)
+    for _, name in ipairs({ "syn", "fluxus", "krnl", "solara", "wave", "xeno", "nihon", "calamari", "electron", "delta", "swift" }) do
+        local eng = getgenv()[name] or _G[name]
+        if eng and eng ~= game then
+            for _, n in ipairs(engineGlobals) do
+                reg(eng[n], "getgenv." .. name .. "." .. n)
+            end
+        end
+    end
+
+    local candidates = {}
+    for fn, tag in pairs(candidateSet) do
+        candidates[#candidates + 1] = { fn = fn, tag = tag }
+    end
+    -- известные прямые кандидаты на случай, если detection выше их не нашёл
+    for _, fn in ipairs({ capturescreenshot, takescreenshot, captureScreenshot, screenshot, takeScreenshot, CaptureScreenshot, captureScreen, getScreenshot, printscreen }) do
+        reg(fn, "direct")
+    end
+    for fn in pairs(candidateSet) do
+        local exists = false
+        for _, c in ipairs(candidates) do if c.fn == fn then exists = true break end end
+        if not exists then candidates[#candidates + 1] = { fn = fn, tag = "direct" } end
+    end
+
     local function readFileSafe(path)
         if readfile and isfile then
             local okF, exists = pcall(isfile, path)
@@ -2711,55 +2808,51 @@ local function captureMatchScreenshot()
         return nil
     end
 
-    local tried = {}
-    for _, fn in ipairs(candidates) do
-        if type(fn) == "function" and not tried[tostring(fn)] then
-            tried[tostring(fn)] = true
-            local beforeList = listAll()
-            local ok, res = pcall(fn, tempName)
-            dbg("screenshot: try " .. tostring(fn) .. " -> ok=" .. tostring(ok) .. " type=" .. typeof(res))
-            local b = waitTemp(1.2)
-            if b then
-                dbg("screenshot: captured via file, " .. tostring(#b) .. " bytes")
-                return b
-            end
-            if ok then
-                if type(res) == "string" and #res > 100 then
-                    dbg("screenshot: captured via return string, " .. tostring(#res) .. " bytes")
-                    return res
-                elseif type(res) == "table" and type(res.Content) == "string" and #res.Content > 100 then
-                    dbg("screenshot: captured via return table.Content")
-                    return res.Content
+    -- Перебираем все кандидаты: с именем файла, без, с таблицей {Name=...}
+    for _, cand in ipairs(candidates) do
+        local fn = cand.fn
+        local beforeList = listAll()
+        local attempts = {
+            { "name", function() return fn(tempName) end },
+            { "none", function() return fn() end },
+            { "table", function() return fn({ Name = tempName, FileName = tempName }) end },
+            { "named2", function() return fn(baseName) end }
+        }
+        local got = nil
+        for _, at in ipairs(attempts) do
+            if not got then
+                local ok, res = pcall(at[2])
+                dbg("screenshot: [" .. tostring(cand.tag) .. ":" .. at[1] .. "] -> ok=" .. tostring(ok) .. " type=" .. typeof(res))
+                got = waitTemp(0.8) -- файл, записанный движком
+                if not got and ok then
+                    if type(res) == "string" and #res > 100 then
+                        got = res
+                    elseif type(res) == "table" then
+                        if type(res.Content) == "string" and #res.Content > 100 then got = res.Content
+                        elseif type(res.data) == "string" and #res.data > 100 then got = res.data end
+                    end
+                end
+                if not got and ok and type(res) == "string" then
+                    local bytes = readFileSafe(res)
+                    if bytes then got = bytes end
+                end
+                if not got then
+                    got = findNewImageFile(beforeList)
+                end
+                if got then
+                    dbg("screenshot: captured via [" .. tostring(cand.tag) .. ":" .. at[1] .. "], " .. tostring(#got) .. " bytes")
+                    return got
                 end
             end
-            -- некоторые экзекьюторы делают скрин только без аргументов (возвращают байты/путь или пишут свой файл)
-            local ok2, res2 = pcall(fn)
-            local b2 = waitTemp(0.6)
-            if b2 then
-                dbg("screenshot: captured via file (no-arg), " .. tostring(#b2) .. " bytes")
-                return b2
-            end
-            if ok2 and type(res2) == "string" and #res2 > 100 then
-                dbg("screenshot: captured via return (no-arg), " .. tostring(#res2) .. " bytes")
-                return res2
-            end
-            if ok2 and type(res2) == "string" then
-                local bytes = readFileSafe(res2)
-                if bytes then
-                    dbg("screenshot: captured via return path: " .. tostring(res2))
-                    return bytes
-                end
-            end
-            local b3 = findNewImageFile(beforeList)
-            if b3 then return b3 end
         end
     end
-    dbg("screenshot: FAILED — no capture function or empty result. Functions: capturescreenshot=" .. tostring(capturescreenshot ~= nil)
-        .. " takescreenshot=" .. tostring(takescreenshot ~= nil)
-        .. " captureScreenshot=" .. tostring(captureScreenshot ~= nil)
-        .. " screenshot=" .. tostring(screenshot ~= nil)
-        .. " syn=" .. tostring(syn ~= nil)
-        .. " fluxus=" .. tostring(fluxus ~= nil))
+    dbg("screenshot: FAILED — no capture function or empty result. engine detected: syn=" .. tostring(syn ~= nil)
+        .. " fluxus=" .. tostring(fluxus ~= nil)
+        .. " solara=" .. tostring(solara ~= nil)
+        .. " wave=" .. tostring(wave ~= nil)
+        .. " xeno=" .. tostring(xeno ~= nil)
+        .. " getgenv.screenshot=" .. tostring(getgenv().screenshot ~= nil)
+        .. " _G.screenshot=" .. tostring(_G.screenshot ~= nil))
     return nil
 end
 

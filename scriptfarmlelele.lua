@@ -202,6 +202,9 @@ loadConfig()
 if Config.AutoUseHordes ~= "On" and Config.AutoUseHordes ~= "Off" then
     Config.AutoUseHordes = "On" -- старое значение "Ask" больше не используется
 end
+if Config.ArenaMode == "Floor Replay" then
+    Config.ArenaMode = "Training" -- Training и есть повтор пройденного этажа (fight)
+end
 -- чистим устаревший флаг автозапуска арены (например, если Auto Join Selected Arena Mode выключен)
 if not Config.AutoArenaJoin and not Config.AutoNextFloor then
     Config.PendingArenaStart = false
@@ -966,7 +969,7 @@ local function updateArenaFloorDisplay()
     if ArenaFloorPara and ArenaFloorPara.SetDesc then
         local maxFloor = tonumber(Config.ArenaFloor) or 1
         pcall(function()
-            ArenaFloorPara:SetDesc("Floor: " .. tostring(maxFloor) .. " (auto: current / max available) • Fight/Training floor: " .. tostring(math.max(1, maxFloor - 1)))
+            ArenaFloorPara:SetDesc("Floor: " .. tostring(maxFloor) .. " (auto: current / max available) • Training floor: " .. tostring(math.max(1, maxFloor - 1)))
         end)
     end
 end
@@ -987,11 +990,8 @@ local function getArenaPortalArgs()
     local floorNum = tonumber(Config.ArenaFloor) or 1
     if Config.ArenaMode == "Survival" then
         mode = "survival"
-    elseif Config.ArenaMode == "Floor Replay" then
-        -- Fight-режим: повтор пройденного этажа (последний пройденный = max_available - 1)
-        mode = "fight"
-        floorNum = math.max(1, floorNum - 1)
     elseif Config.ArenaMode == "Training" then
+        -- Training = повтор пройденного этажа (max_available - 1)
         mode = "training"
         floorNum = math.max(1, floorNum - 1)
     end -- "Floor Climb" -> climb с max доступным этажом
@@ -1059,8 +1059,8 @@ SecArena:Button({
 
 SecArena:Dropdown({
     Title = "Arena Mode",
-    Values = {"Floor Climb", "Floor Replay", "Training", "Survival"},
-    Value = parseDropVal(Config.ArenaMode),
+    Values = {"Floor Climb", "Training", "Survival"},
+    Value = (Config.ArenaMode == "Training" or Config.ArenaMode == "Survival") and Config.ArenaMode or "Floor Climb",
     Callback = function(val)
         Config.ArenaMode = parseDropVal(val)
         saveConfig()
@@ -2808,11 +2808,8 @@ task.spawn(function()
             or titleStr:lower():find("fight") ~= nil
             or titleStr:lower():find("training") ~= nil
             or ((Config.InArenaRun or getgenv().AA_InArenaRun) and game.PlaceId ~= 8304191830)
-        -- "Fight: Floor N" (mode="fight") — повтор пройденного этажа: replay перезапускает ТОТ ЖЕ этаж.
-        -- "Climb: Floor N" (mode="climb") — replay запускает СЛЕДУЮЩИЙ этаж.
-        -- "Training: Floor N" (mode="training") — отдельный тренинг.
-        local isFightMatch = isArenaMatch and (titleStr:lower():find("fight") ~= nil or (Config.ArenaMode == "Floor Replay" and titleStr:lower():find("training") == nil and titleStr:lower():find("climb") == nil))
-        local isTrainingMatch = isArenaMatch and (titleStr:lower():find("training") ~= nil or (Config.ArenaMode == "Training" and titleStr:lower():find("fight") == nil))
+        -- replay в арене: в Climb — следующий этаж, в Fight/Training — тот же этаж.
+        -- Если сервер replay не даёт (например, после луза) — возвращает false, тогда выходим в лобби.
 
         local function leaveAndRepeatArena()
             -- выход в лобби: авто-цикл заново откроет портал на нужный этаж
@@ -2847,22 +2844,13 @@ task.spawn(function()
 
         if Config.AutoNextFloor and isArenaMatch then
             if isWin then
-                if isTrainingMatch then
-                    notify("Auto Next Floor", "Training finished - repeating Training (Floor " .. tostring(math.max(1, Config.ArenaFloor - 1)) .. ")", "rotate-ccw", 4)
+                notify("Auto Next Floor", "Floor finished! Replay -> next/same floor...", "chevrons-up", 4)
+                local okV, resV = pcall(function()
+                    return Endpoints["set_game_finished_vote"]:InvokeServer("replay")
+                end)
+                dbg("arena next floor vote: " .. tostring(okV) .. " / " .. tostring(resV))
+                if not okV or resV == false then
                     leaveAndRepeatArena()
-                else
-                    if isFightMatch then
-                        notify("Auto Next Floor", "Fight Floor " .. tostring(math.max(1, Config.ArenaFloor - 1)) .. " cleared! Restarting same Fight floor...", "rotate-ccw", 4)
-                    else
-                        notify("Auto Next Floor", "Floor cleared! Starting Floor " .. tostring(Config.ArenaFloor), "chevrons-up", 4)
-                    end
-                    local okV, resV = pcall(function()
-                        return Endpoints["set_game_finished_vote"]:InvokeServer("replay")
-                    end)
-                    dbg("arena next floor vote: " .. tostring(okV) .. " / " .. tostring(resV))
-                    if not okV or resV == false then
-                        leaveAndRepeatArena()
-                    end
                 end
             else
                 -- Поражение: replay недоступен (сервер отвечает false и сам возвращает в лобби через ~7с).
@@ -2898,11 +2886,8 @@ task.spawn(function()
             end
         elseif Config.AutoReplay then
             if isArenaMatch then
-                if isTrainingMatch and isWin then
-                    notify("Auto Replay", "Repeating Training (Floor " .. tostring(math.max(1, Config.ArenaFloor - 1)) .. ")", "rotate-ccw", 4)
-                    leaveAndRepeatArena()
-                elseif isWin then
-                    notify("Auto Replay", (isFightMatch and "Restarting Fight Floor " or "Next floor! Starting Floor ") .. tostring(isFightMatch and math.max(1, Config.ArenaFloor - 1) or Config.ArenaFloor), "rotate-ccw", 4)
+                if isWin then
+                    notify("Auto Replay", "Replay -> next/same floor...", "rotate-ccw", 4)
                     local okV, resV = pcall(function()
                         return Endpoints["set_game_finished_vote"]:InvokeServer("replay")
                     end)

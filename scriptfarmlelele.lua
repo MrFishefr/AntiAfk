@@ -114,7 +114,7 @@ local Config = {
     ArenaDifficulty = "Normal",
     PendingArenaStart = false,
     AutoArenaJoin = false,
-    AutoUseHordes = "Ask",
+    AutoUseHordes = "On",
     AutoVoteStart = false,
     AutoReplay = false,
     AutoNext = false,
@@ -166,6 +166,9 @@ function parseDropVal(val)
 end
 
 loadConfig()
+if Config.AutoUseHordes ~= "On" and Config.AutoUseHordes ~= "Off" then
+    Config.AutoUseHordes = "On" -- старое значение "Ask" больше не используется
+end
 dbg("config loaded")
 
 -- ==========================================
@@ -1027,15 +1030,36 @@ SecArena:Toggle({
     end
 })
 
+-- Игровые настройки хордов (из дампов): toggle_setting("auto_skip_horde", bool) / toggle_setting("never_skip_horde", bool)
+-- Три состояния хордов в игре: Ask / Yes / No
+--   Yes (On):  auto_skip_horde = true,  never_skip_horde = false -> скипает хорды
+--   No  (Off): auto_skip_horde = false, never_skip_horde = true  -> никогда не скипает хорды
+--   Ask:       auto_skip_horde = false, never_skip_horde = false -> не используется
+local hordeSettingsAppliedMode = nil
+local function applyHordeSettings(mode)
+    local isYes = (mode == "On")
+    local isNo = (mode == "Off")
+    pcall(function() Endpoints["toggle_setting"]:InvokeServer("auto_skip_horde", isYes) end)
+    pcall(function() Endpoints["toggle_setting"]:InvokeServer("never_skip_horde", isNo) end)
+    dbg("horde settings applied: mode=" .. tostring(mode) .. " auto_skip_horde=" .. tostring(isYes) .. " never_skip_horde=" .. tostring(isNo))
+end
+
 SecArena:Dropdown({
     Title = "Auto Use Hordes",
-    Values = {"On", "Off", "Ask"},
-    Value = parseDropVal(Config.AutoUseHordes),
+    Desc = "On = Yes (skip hordes) | Off = No (never skip hordes)",
+    Values = {"On", "Off"},
+    Value = (Config.AutoUseHordes == "Off") and "Off" or "On",
     Callback = function(val)
         local modeStr = parseDropVal(val)
+        if modeStr ~= "On" and modeStr ~= "Off" then modeStr = "On" end
         Config.AutoUseHordes = modeStr
         saveConfig()
-        notify("Auto Use Hordes", "Mode set to: " .. modeStr, "flame", 2.5)
+        hordeSettingsAppliedMode = nil
+        if game.PlaceId ~= 8304191830 then
+            applyHordeSettings(modeStr)
+            hordeSettingsAppliedMode = modeStr
+        end
+        notify("Auto Use Hordes", modeStr == "On" and "Yes: skip hordes" or "No: never skip hordes", "flame", 2.5)
     end
 })
 
@@ -2065,83 +2089,75 @@ task.spawn(function()
     end
 end)
 
-local hordePopupOpen = false
 local lastHordeCheck = 0
+
+local function findHordePrompt()
+    for _, obj in ipairs(PlayerGui:GetDescendants()) do
+        if obj:IsA("TextLabel") and obj.Visible then
+            local t = obj.Text:lower()
+            if t:find("horde") and (t:find("use") or t:find("summon") or t:find("activate") or t:find("spawn") or t:find("?")) then
+                local yesBtn, noBtn = nil, nil
+                local root = obj.Parent
+                for _ = 1, 3 do
+                    if not root then break end
+                    for _, b in ipairs(root:GetDescendants()) do
+                        if b:IsA("GuiButton") and b.Visible then
+                            local bt = b:IsA("TextButton") and b.Text:lower() or ""
+                            for _, sub in ipairs(b:GetDescendants()) do
+                                if sub:IsA("TextLabel") then bt = bt .. " " .. sub.Text:lower() end
+                            end
+                            if bt:find("yes") or bt:find("use") or bt:find("accept") or bt:find("confirm") then
+                                yesBtn = b
+                            elseif bt:find("no") or bt:find("skip") or bt:find("decline") or bt:find("cancel") then
+                                noBtn = b
+                            end
+                        end
+                    end
+                    if yesBtn or noBtn then break end
+                    root = root.Parent
+                end
+                return true, yesBtn, noBtn
+            end
+        end
+    end
+    return false, nil, nil
+end
+
+local function doHordeChoice(useHorde, yesBtn, noBtn)
+    -- vote_skip_horde(true) = скипнуть хорд (No), vote_skip_horde(false) = не скипать (Yes / Use)
+    if useHorde then
+        if yesBtn then triggerButton(yesBtn) return end
+        pcall(function() Endpoints["vote_skip_horde"]:InvokeServer(false) end)
+    else
+        if noBtn then triggerButton(noBtn) return end
+        pcall(function() Endpoints["vote_skip_horde"]:InvokeServer(true) end)
+    end
+end
 
 task.spawn(function()
     while task.wait(1) do
         if CURRENT_SESSION ~= getgenv().AA_Hub_Session then break end
-        if game.PlaceId ~= 8304191830 and (tick() - lastHordeCheck > 2.5) then
-            local hordeDetected = false
-            local yesBtn, noBtn = nil, nil
-            for _, obj in ipairs(PlayerGui:GetDescendants()) do
-                if obj:IsA("TextLabel") and obj.Visible then
-                    local t = obj.Text:lower()
-                    if t:find("horde") and (t:find("use") or t:find("summon") or t:find("activate") or t:find("spawn") or t:find("?")) then
-                        hordeDetected = true
-                        local root = obj.Parent
-                        for _ = 1, 3 do
-                            if not root then break end
-                            for _, b in ipairs(root:GetDescendants()) do
-                                if b:IsA("GuiButton") and b.Visible then
-                                    local bt = b:IsA("TextButton") and b.Text:lower() or ""
-                                    for _, sub in ipairs(b:GetDescendants()) do
-                                        if sub:IsA("TextLabel") then bt = bt .. " " .. sub.Text:lower() end
-                                    end
-                                    if bt:find("yes") or bt:find("use") or bt:find("accept") or bt:find("confirm") then
-                                        yesBtn = b
-                                    elseif bt:find("no") or bt:find("skip") or bt:find("decline") or bt:find("cancel") then
-                                        noBtn = b
-                                    end
-                                end
-                            end
-                            if yesBtn or noBtn then break end
-                            root = root.Parent
-                        end
-                        break
-                    end
-                end
+        if game.PlaceId ~= 8304191830 then
+            -- один раз на матч/смену режима выставляем игровые настройки хордов через toggle_setting
+            local hordeMode = Config.AutoUseHordes
+            if (hordeMode == "On" or hordeMode == "Off") and hordeSettingsAppliedMode ~= hordeMode then
+                applyHordeSettings(hordeMode)
+                hordeSettingsAppliedMode = hordeMode
+                lastHordeCheck = 0
             end
-            if hordeDetected then
-                lastHordeCheck = tick()
-                if Config.AutoUseHordes == "On" then
-                    if yesBtn then triggerButton(yesBtn) end
-                    pcall(function() Endpoints["vote_skip_horde"]:InvokeServer(true) end)
-                    notify("Hordes", "Auto-activated Horde!", "flame", 2.5)
-                elseif Config.AutoUseHordes == "Off" then
-                    if noBtn then triggerButton(noBtn) end
-                    pcall(function() Endpoints["vote_skip_horde"]:InvokeServer(false) end)
-                    notify("Hordes", "Auto-skipped Horde.", "shield", 2.5)
-                elseif Config.AutoUseHordes == "Ask" and not hordePopupOpen then
-                    hordePopupOpen = true
-                    pcall(function()
-                        WindUI:Popup({
-                            Title = "Horde Available",
-                            Icon = "flame",
-                            Content = "Do you want to use / summon the Horde now?",
-                            Buttons = {
-                                {
-                                    Title = "Skip (Off)",
-                                    Variant = "Secondary",
-                                    Callback = function()
-                                        hordePopupOpen = false
-                                        if noBtn then triggerButton(noBtn) end
-                                        pcall(function() Endpoints["vote_skip_horde"]:InvokeServer(false) end)
-                                    end
-                                },
-                                {
-                                    Title = "Use Horde (On)",
-                                    Icon = "flame",
-                                    Variant = "Primary",
-                                    Callback = function()
-                                        hordePopupOpen = false
-                                        if yesBtn then triggerButton(yesBtn) end
-                                        pcall(function() Endpoints["vote_skip_horde"]:InvokeServer(true) end)
-                                    end
-                                }
-                            }
-                        })
-                    end)
+            if (tick() - lastHordeCheck > 2.5) then
+                local hordeDetected, yesBtn, noBtn = findHordePrompt()
+                if hordeDetected then
+                    lastHordeCheck = tick()
+                    if Config.AutoUseHordes == "On" then
+                        -- On = Yes: скипать хорды
+                        doHordeChoice(false, yesBtn, noBtn)
+                        notify("Hordes", "Horde skipped (Yes).", "shield", 2.5)
+                    else
+                        -- Off = No: никогда не скипать хорды
+                        doHordeChoice(true, yesBtn, noBtn)
+                        notify("Hordes", "Horde NOT skipped (No).", "flame", 2.5)
+                    end
                 end
             end
         end

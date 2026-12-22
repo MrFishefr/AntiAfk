@@ -4048,14 +4048,28 @@ task.spawn(function()
         if isArenaMatch then
             -- arena_stats.floor = актуальный max доступный этаж ПОСЛЕ матча:
             --   победа в Climb: floor_from=2, floor=3 (открыт следующий)
-            --   победа/поражение в Fight: floor_from=6, floor=5 (поражение опускает на этаж ниже)
+            --   победа в Fight/Training: floor_from==floor (этаж НЕ растёт; match_floor = floor-1)
+            --   поражение в Fight: floor_from=6, floor=5 (опускает max на 1)
             local floorFrom = tonumber(arenaStats and arenaStats.floor_from) or tonumber(arenaStats and arenaStats.match_floor) or tonumber(Config.ArenaFloor) or 1
             local floorAfter = tonumber(arenaStats and arenaStats.floor)
-            local newFloor = floorAfter or (isWin and (floorFrom + 1) or floorFrom)
+            -- Победа: только Climb-подъём повышает max (floor > floor_from). Fight/Training победу не трогаем,
+            -- иначе сервер (иногда возвращающий floor == match_floor) сдвигает Config.ArenaFloor на этаж вниз,
+            -- и следующий Fight откроется на (новый max-1) вместо прежнего.
+            local newFloor
+            if isWin then
+                if floorAfter and floorFrom and floorAfter > floorFrom then
+                    newFloor = floorAfter
+                else
+                    newFloor = floorFrom -- победа без роста (Fight/Training): max не меняем
+                end
+            else
+                newFloor = floorAfter or floorFrom -- поражение: max опускается на 1 (или остаётся)
+            end
             if Config.ArenaFloor ~= newFloor then
                 Config.ArenaFloor = newFloor
                 saveConfig()
                 updateArenaFloorDisplay()
+                dbg("arena floor set after match: " .. tostring(newFloor) .. " (win=" .. tostring(isWin) .. " from=" .. tostring(floorFrom) .. " after=" .. tostring(floorAfter) .. ")")
             end
         end
 

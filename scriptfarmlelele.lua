@@ -3,10 +3,10 @@
 
     GitHub loader:
       1. Replace SCRIPT_URL below with your raw GitHub URL:
-         https://raw.githubusercontent.com/<user>/<repo>/main/AA_Hub.lua
+         https://raw.githubusercontent.com/<user>/<repo>/main/Chasi_Macro.lua
       2. Upload THIS file to that repo (public).
       3. Run it once in the executor:
-         loadstring(game:HttpGet("https://raw.githubusercontent.com/<user>/<repo>/main/AA_Hub.lua"))()
+         loadstring(game:HttpGet("https://raw.githubusercontent.com/<user>/<repo>/main/Chasi_Macro.lua"))()
 
     After that the script re-queues itself on every teleport (queue_on_teleport),
     so no autoexec folder / loader file on the device is needed.
@@ -19,12 +19,10 @@ local RunService = game:GetService("RunService")
 local CoreGui = game:GetService("CoreGui")
 
 if getgenv().AA_Hub_Running_Job == game.JobId and game.JobId ~= "" then
-    warn("[AA-DEBUG] Already injected in this server, skipping duplicate.")
+    warn("[Chasi-DEBUG] Already injected in this server, skipping duplicate.")
     return
 end
 getgenv().AA_Hub_Running_Job = game.JobId
--- предыдущий queue_on_teleport уже сработал (мы в новом job) — разрешаем поставить его заново
-getgenv().AA_Hub_TeleportQueued = false
 
 getgenv().AA_Hub_Session = (getgenv().AA_Hub_Session or 0) + 1
 local CURRENT_SESSION = getgenv().AA_Hub_Session
@@ -34,7 +32,7 @@ local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
 local Endpoints = ReplicatedStorage:WaitForChild("endpoints"):WaitForChild("client_to_server")
 local ServerEvents = ReplicatedStorage:WaitForChild("endpoints"):WaitForChild("server_to_client")
 local DEBUG = true
-local function dbg(msg) if DEBUG then print("[AA-DEBUG] " .. tostring(msg)) end end
+local function dbg(msg) if DEBUG then print("[Chasi-DEBUG] " .. tostring(msg)) end end
 
 
 -- ==========================================
@@ -88,11 +86,42 @@ end
 -- ==========================================
 -- 2. КОНФИГ, АВТОСЕЙВ И УТИЛИТЫ
 -- ==========================================
-local MACRO_FOLDER = "CustomMacroHub"
-local CONFIG_FILE = "CustomMacroHub_Config.json"
+local MACRO_FOLDER = "Chasi Macro"
+local CONFIG_FILE = "Chasi Macro/config.json"
+local LEGACY_MACRO_FOLDER = "CustomMacroHub"
+local LEGACY_CONFIG_FILE = "CustomMacroHub_Config.json"
 
 if makefolder and isfolder and not isfolder(MACRO_FOLDER) then
     makefolder(MACRO_FOLDER)
+end
+
+-- миграция со старой папки CustomMacroHub (если есть)
+if readfile and writefile and isfile then
+    if isfile(LEGACY_CONFIG_FILE) and not isfile(CONFIG_FILE) then
+        pcall(function()
+            local oldData = readfile(LEGACY_CONFIG_FILE)
+            if oldData and #oldData > 0 then
+                writefile(CONFIG_FILE, oldData)
+            end
+        end)
+    end
+    if listfiles and isfolder and isfolder(LEGACY_MACRO_FOLDER) then
+        pcall(function()
+            for _, f in ipairs(listfiles(LEGACY_MACRO_FOLDER)) do
+                local clean = tostring(f):gsub(string.char(92), "/")
+                local n = clean:match("([^/]+%.json)$")
+                if n then
+                    local newPath = MACRO_FOLDER .. "/" .. n
+                    if not isfile(newPath) then
+                        local okR, content = pcall(readfile, f)
+                        if okR and content then
+                            pcall(writefile, newPath, content)
+                        end
+                    end
+                end
+            end
+        end)
+    end
 end
 
 local Config = {
@@ -101,6 +130,7 @@ local Config = {
     AutoSummon = false,
     SummonMode = "10x",
     SelectedBanners = {Legacy = true},
+    EquippedTeamCache = {},
     AutoJoin = false,
     JoinMode = "Story",
     JoinMapId = "namek",
@@ -138,6 +168,9 @@ local Config = {
 local function saveConfig()
     if writefile then
         pcall(function()
+            if makefolder and isfolder and not isfolder(MACRO_FOLDER) then
+                makefolder(MACRO_FOLDER)
+            end
             writefile(CONFIG_FILE, HttpService:JSONEncode(Config))
         end)
     end
@@ -169,38 +202,56 @@ loadConfig()
 if Config.AutoUseHordes ~= "On" and Config.AutoUseHordes ~= "Off" then
     Config.AutoUseHordes = "On" -- старое значение "Ask" больше не используется
 end
+-- чистим устаревший флаг автозапуска арены (например, если Auto Join Selected Arena Mode выключен)
+if not Config.AutoArenaJoin and not Config.AutoNextFloor then
+    Config.PendingArenaStart = false
+end
+getgenv().AA_PendingArenaStart = Config.PendingArenaStart
 dbg("config loaded")
 
+-- авто-сейв конфига (на случай изменений настроек вне колбэков / перед вылетом)
+task.spawn(function()
+    while CURRENT_SESSION == getgenv().AA_Hub_Session do
+        task.wait(30)
+        if CURRENT_SESSION ~= getgenv().AA_Hub_Session then break end
+        saveConfig()
+    end
+end)
+
 -- ==========================================
--- 0.1 GITHUB LOADER + AUTO-EXEC ON TELEPORT
+-- 0.1 GITHUB LOADER + AUTO-EXEC ON TELEPORT (единый для всех телепортов)
 -- ==========================================
 dbg("section 0.1: github loader")
 local SCRIPT_URL = "https://raw.githubusercontent.com/MrFishefr/AntiAfk/refs/heads/main/scriptfarmlelele.lua"
 
--- этот код выполнится в новом месте после телепорта
+-- этот код выполнится в новом job/place после телепорта
 local function buildLoaderCode()
     return table.concat({
         "task.wait(1)",
         "repeat task.wait(0.5) until game:IsLoaded()",
+        "task.wait(0.5)",
+        "local url = " .. string.format("%q", SCRIPT_URL),
         "local ok, err = pcall(function()",
-        '    loadstring(game:HttpGet("' .. SCRIPT_URL .. '"))()',
+        '    loadstring(game:HttpGet(url .. "?t=" .. tostring(os.time())))()',
         "end)",
-        'if not ok then warn("[AA Hub] reload failed: " .. tostring(err)) end',
+        'if not ok then warn("[Chasi Macro] reload failed: " .. tostring(err)) end',
     }, "\n")
 end
 
 local function queueAutoExec()
-    if not Config.AutoExecEnabled then return end
-    if getgenv().AA_Hub_TeleportQueued then return end
-    if SCRIPT_URL:find("ТВОЙ_НИК") then return end
+    if not Config.AutoExecEnabled then return false end
+    if SCRIPT_URL:find("ТВОЙ_НИК") then return false end
     local qot = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
-    if qot then
-        getgenv().AA_Hub_TeleportQueued = true
-        pcall(qot, buildLoaderCode())
+    if not qot then
+        dbg("autoexec: queue_on_teleport не поддерживается экзекьютором")
+        return false
     end
+    local ok = pcall(qot, buildLoaderCode())
+    dbg("autoexec armed: " .. tostring(ok))
+    return ok
 end
 
-queueAutoExec() -- ставим в очередь при каждом запуске (важно!)
+queueAutoExec() -- ставим в очередь при каждом запуске скрипта (в каждом job/place)
 dbg("autoexec queued")
 
 local function httpRequest(options)
@@ -464,7 +515,7 @@ local Window = WindUI:CreateWindow({
     Title = "Chasi's Macro",
     Icon = "sparkles",
     Author = "Anime Adventures",
-    Folder = "NousigiAAHub",
+    Folder = "Chasi Macro",
     Size = UDim2.fromOffset(600, 440),
     Transparent = true,
     Theme = "Dark",
@@ -910,9 +961,35 @@ local function setArenaPending(v)
     saveConfig()
 end
 
+local ArenaFloorPara
+local function updateArenaFloorDisplay()
+    if ArenaFloorPara and ArenaFloorPara.SetDesc then
+        pcall(function()
+            ArenaFloorPara:SetDesc("Floor: " .. tostring(Config.ArenaFloor or 1) .. " (auto: current / max available floor)")
+        end)
+    end
+end
+
+local function setArenaFloorDetected(n, source)
+    n = tonumber(n)
+    if not n or n < 1 then return end
+    if Config.ArenaFloor ~= n then
+        Config.ArenaFloor = n
+        saveConfig()
+        updateArenaFloorDisplay()
+        dbg("arena floor detected (" .. tostring(source) .. "): " .. tostring(n))
+    end
+end
+
 local function getArenaPortalArgs()
+    local mode = "climb"
+    if Config.ArenaMode == "Survival" then
+        mode = "survival"
+    elseif Config.ArenaMode == "Training" then
+        mode = "training"
+    end -- "Floor Climb" и "Floor Replay" используют climb с текущим этажом
     return {
-        mode = (Config.ArenaMode == "Survival") and "survival" or "climb",
+        mode = mode,
         floor = tonumber(Config.ArenaFloor) or 1,
         difficulty = Config.ArenaDifficulty or "Normal"
     }
@@ -937,15 +1014,15 @@ local function startArenaMode()
 end
 
 -- Переход из мейн-лобби в job Heaven's Stadium (сервер телепортирует в новый job).
--- После телепорта скрипт перезапустится через queue_on_teleport и увидит PendingArenaStart.
-local function enterArenaLobby()
+-- autoStart=true — после перехода в арене автоматически открыть портал (для Auto Join Selected Arena Mode).
+local function enterArenaLobby(autoStart)
     local now = tick()
     if getgenv().AA_LastArenaEnter and (now - getgenv().AA_LastArenaEnter) < 15 then
         return false
     end
     getgenv().AA_LastArenaEnter = now
-    setArenaPending(true)
-    dbg("arena_lobby_enter(1, false) -> teleport to arena job")
+    setArenaPending(autoStart and true or false)
+    dbg("arena_lobby_enter(1, false) -> teleport to arena job (autoStart=" .. tostring(autoStart) .. ")")
     safeInvoke("arena_lobby_enter", 1, false)
     return true
 end
@@ -956,12 +1033,10 @@ local function teleportToHeavensStadium()
         local loc = getArenaLocation()
         dbg("teleportToHeavensStadium: loc=" .. tostring(loc))
         if loc == "arena" then
-            setArenaPending(true)
-            if startArenaMode() then
-                setArenaPending(false)
-            end
+            notify("Heaven's Stadium", "You are already in Heaven's Stadium", "navigation", 3)
         elseif loc == "lobby" then
-            enterArenaLobby()
+            -- только телепорт в арену, без авто-открытия портала/старта матча
+            enterArenaLobby(false)
         end
     end)
 end
@@ -977,7 +1052,7 @@ SecArena:Button({
 
 SecArena:Dropdown({
     Title = "Arena Mode",
-    Values = {"Floor Climb", "Survival"},
+    Values = {"Floor Climb", "Floor Replay", "Training", "Survival"},
     Value = parseDropVal(Config.ArenaMode),
     Callback = function(val)
         Config.ArenaMode = parseDropVal(val)
@@ -985,17 +1060,60 @@ SecArena:Dropdown({
     end
 })
 
-SecArena:Input({
-    Title = "Floor (Floor Climb)",
-    Placeholder = "1",
-    Icon = "layers",
-    Value = tostring(Config.ArenaFloor or 1),
-    Callback = function(txt)
-        local n = tonumber(tostring(txt):match("%d+"))
-        Config.ArenaFloor = n and math.max(1, n) or 1
-        saveConfig()
-    end
+ArenaFloorPara = SecArena:Paragraph({
+    Title = "Current Floor (auto, not editable)",
+    Desc = "Floor: " .. tostring(Config.ArenaFloor or 1) .. " (auto: current / max available floor)"
 })
+
+-- Авто-определение текущего/максимального доступного этажа игрока (вписывать вручную нельзя)
+task.spawn(function()
+    local changedEv = ServerEvents:WaitForChild("heavens_arena_changed", 20)
+    if changedEv then
+        changedEv.OnClientEvent:Connect(function(data)
+            if type(data) ~= "table" then return end
+            local f = tonumber(data.f) or tonumber(data.floor) or tonumber(data.b)
+            if f then setArenaFloorDetected(f, "heavens_arena_changed") end
+        end)
+    end
+    local loc = getArenaLocation()
+    local waitedLoc = 0
+    while loc == nil and waitedLoc < 10 do
+        task.wait(0.5)
+        waitedLoc = waitedLoc + 0.5
+        loc = getArenaLocation()
+    end
+    if loc == "arena" then
+        local function scanFloor(tbl, depth)
+            depth = depth or 0
+            if type(tbl) ~= "table" or depth > 3 then return nil end
+            for _, k in ipairs({"f", "floor", "max_floor", "best_floor", "current_floor", "floor_max"}) do
+                local v = tbl[k]
+                if type(v) == "number" and v > 0 then return v end
+            end
+            for _, v in pairs(tbl) do
+                if type(v) == "table" then
+                    local r = scanFloor(v, depth + 1)
+                    if r then return r end
+                end
+            end
+            return nil
+        end
+        task.wait(1)
+        for _, name in ipairs({"get_arena_tv_board", "get_arena_auto"}) do
+            local ok, res = pcall(function()
+                local rem = Endpoints:FindFirstChild(name)
+                if rem then return rem:InvokeServer() end
+            end)
+            if ok then
+                local f = scanFloor(res)
+                if f then
+                    setArenaFloorDetected(f, name)
+                    break
+                end
+            end
+        end
+    end
+end)
 
 SecArena:Dropdown({
     Title = "Arena Difficulty",
@@ -1330,23 +1448,248 @@ PlayToggle = SecMacro:Toggle({
 
 
 -- ==========================================
+-- 9.1 ТЕКУЩАЯ КОМАНДА (6 VIEWPORT ВО ВКЛАДКЕ MACRO)
+-- ==========================================
+dbg("section 9.1: team viewports")
+local SecTeam = TabMacro:Section({Title = "Current Team Equipped:", Opened = true})
+
+local teamViewports = {}
+local lastTeamSig = ""
+
+do
+    local content = SecTeam.ElementFrame.Outline.Content
+    local holder = Instance.new("Frame")
+    holder.Name = "TeamViewports"
+    holder.LayoutOrder = 9999
+    holder.Size = UDim2.new(1, 0, 0, 252)
+    holder.BackgroundTransparency = 1
+    holder.Parent = content
+
+    for i = 1, 6 do
+        local col = (i - 1) % 3
+        local row = math.floor((i - 1) / 3)
+        local cell = Instance.new("Frame")
+        cell.Name = "SlotCell" .. tostring(i)
+        cell.Size = UDim2.new(1 / 3, -6, 0, 120)
+        cell.Position = UDim2.new(col / 3, col * 6 + 3, 0, row * 126 + 2)
+        cell.BackgroundTransparency = 1
+        cell.Parent = holder
+
+        local vp = Instance.new("ViewportFrame")
+        vp.Name = "Viewport"
+        vp.Size = UDim2.fromOffset(86, 86)
+        vp.AnchorPoint = Vector2.new(0.5, 0)
+        vp.Position = UDim2.new(0.5, 0, 0, 0)
+        vp.BackgroundColor3 = Color3.fromRGB(26, 26, 32)
+        vp.BackgroundTransparency = 0
+        vp.BorderSizePixel = 0
+        vp.Ambient = Color3.fromRGB(175, 175, 175)
+        vp.LightColor = Color3.fromRGB(255, 255, 255)
+        vp.LightDirection = Vector3.new(-1, -1, -1)
+        vp.Parent = cell
+
+        local vpCorner = Instance.new("UICorner")
+        vpCorner.CornerRadius = UDim.new(0, 8)
+        vpCorner.Parent = vp
+
+        local vpStroke = Instance.new("UIStroke")
+        vpStroke.Thickness = 1
+        vpStroke.Color = Color3.fromRGB(70, 70, 85)
+        vpStroke.Parent = vp
+
+        local cam = Instance.new("Camera")
+        cam.FieldOfView = 32
+        cam.Parent = vp
+        vp.CurrentCamera = cam
+
+        local nameLbl = Instance.new("TextLabel")
+        nameLbl.Name = "UnitName"
+        nameLbl.Size = UDim2.new(1, 0, 0, 16)
+        nameLbl.Position = UDim2.new(0, 0, 1, -30)
+        nameLbl.BackgroundTransparency = 1
+        nameLbl.Font = Enum.Font.GothamBold
+        nameLbl.TextSize = 11
+        nameLbl.TextColor3 = Color3.fromRGB(255, 255, 255)
+        nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+        nameLbl.Text = "Empty"
+        nameLbl.Parent = cell
+
+        local lvlLbl = Instance.new("TextLabel")
+        lvlLbl.Name = "UnitLevel"
+        lvlLbl.Size = UDim2.new(1, 0, 0, 14)
+        lvlLbl.Position = UDim2.new(0, 0, 1, -15)
+        lvlLbl.BackgroundTransparency = 1
+        lvlLbl.Font = Enum.Font.Gotham
+        lvlLbl.TextSize = 10
+        lvlLbl.TextColor3 = Color3.fromRGB(170, 170, 185)
+        lvlLbl.Text = ""
+        lvlLbl.Parent = cell
+
+        teamViewports[i] = { cell = cell, vp = vp, cam = cam, nameLbl = nameLbl, lvlLbl = lvlLbl }
+    end
+end
+
+local function renderTeamViewports()
+    local sg = PlayerGui:FindFirstChild("spawn_units")
+    local lives = sg and sg:FindFirstChild("Lives")
+    local frame = lives and lives:FindFirstChild("Frame")
+    local unitsF = frame and frame:FindFirstChild("Units")
+
+    local sigParts = {}
+    for i = 1, 6 do
+        local slot = unitsF and unitsF:FindFirstChild(tostring(i))
+        local nameLbl = slot and slot:FindFirstChild("name")
+        local okU, uuid = pcall(function() return slot and slot:GetAttribute("_equipped_frame_unit_uuid") end)
+        table.insert(sigParts, tostring(i) .. ":" .. tostring(okU and uuid or nil) .. ":" .. tostring(nameLbl and nameLbl.Text))
+    end
+    local sig = table.concat(sigParts, "|")
+    if sig == lastTeamSig then return end
+    lastTeamSig = sig
+
+    for i = 1, 6 do
+        local tv = teamViewports[i]
+        if tv then
+            local slot = unitsF and unitsF:FindFirstChild(tostring(i))
+            local nameLbl = slot and slot:FindFirstChild("name")
+            local mainF = slot and slot:FindFirstChild("Main")
+            local lvlLbl = mainF and mainF:FindFirstChild("Level")
+            local nm = (nameLbl and nameLbl:IsA("TextLabel") and nameLbl.Text ~= "") and nameLbl.Text or "Empty"
+            tv.nameLbl.Text = tostring(nm)
+            tv.lvlLbl.Text = (lvlLbl and lvlLbl:IsA("TextLabel") and lvlLbl.Text ~= "") and ("Lv. " .. tostring(lvlLbl.Text)) or ""
+
+            for _, ch in ipairs(tv.vp:GetChildren()) do
+                if not ch:IsA("Camera") then ch:Destroy() end
+            end
+
+            local view = mainF and mainF:FindFirstChild("View")
+            local wm = view and view:FindFirstChild("WorldModel")
+            if wm then
+                local okC, clone = pcall(function() return wm:Clone() end)
+                if okC and clone then
+                    clone.Parent = tv.vp
+                    local minP = Vector3.new(math.huge, math.huge, math.huge)
+                    local maxP = Vector3.new(-math.huge, -math.huge, -math.huge)
+                    local found = false
+                    for _, d in ipairs(clone:GetDescendants()) do
+                        if d:IsA("BasePart") and d.Transparency < 1 then
+                            found = true
+                            local cf = d.CFrame
+                            local p = cf.Position
+                            local s = d.Size * 0.5
+                            local rx = cf.RightVector * s.X
+                            local uy = cf.UpVector * s.Y
+                            local bz = cf.LookVector * s.Z
+                            for _, ax in ipairs({-1, 1}) do
+                                for _, ay in ipairs({-1, 1}) do
+                                    for _, az in ipairs({-1, 1}) do
+                                        local c = p + rx * ax + uy * ay + bz * az
+                                        if c.X < minP.X then minP = Vector3.new(c.X, minP.Y, minP.Z) end
+                                        if c.Y < minP.Y then minP = Vector3.new(minP.X, c.Y, minP.Z) end
+                                        if c.Z < minP.Z then minP = Vector3.new(minP.X, minP.Y, c.Z) end
+                                        if c.X > maxP.X then maxP = Vector3.new(c.X, maxP.Y, maxP.Z) end
+                                        if c.Y > maxP.Y then maxP = Vector3.new(maxP.X, c.Y, maxP.Z) end
+                                        if c.Z > maxP.Z then maxP = Vector3.new(maxP.X, maxP.Y, c.Z) end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if found then
+                        local center = (minP + maxP) * 0.5
+                        local size = maxP - minP
+                        local radius = math.max(size.X, size.Y, size.Z) * 0.5
+                        if radius <= 0 then radius = 1 end
+                        local fov = math.rad(tv.cam.FieldOfView)
+                        local dist = (radius / math.tan(fov * 0.5)) * 1.08
+                        local eye = center + Vector3.new(0, size.Y * 0.08, -dist)
+                        tv.cam.CFrame = CFrame.lookAt(eye, center)
+                    end
+                end
+            end
+        end
+    end
+end
+
+task.spawn(function()
+    task.wait(1)
+    while CURRENT_SESSION == getgenv().AA_Hub_Session do
+        pcall(renderTeamViewports)
+        task.wait(1.5)
+    end
+end)
+
+
+-- ==========================================
 -- 10. ВКЛАДКА WEBHOOK (СКРИНШОТ ЭКРАНА + КАСТОМНЫЕ ЭМОДЗИ)
 -- ==========================================
 dbg("section 10: Webhook tab")
 local function captureMatchScreenshot()
     local tempName = "aa_match_result_" .. tostring(os.time()) .. ".png"
-    local capFn = capturescreenshot or takescreenshot or (syn and syn.screenshot)
-    if capFn then
-        pcall(function() capFn(tempName) end)
-        task.wait(0.45)
+    local candidates = {
+        capturescreenshot, takescreenshot, captureScreenshot, screenshot,
+        (syn and syn.screenshot), (fluxus and fluxus.screenshot)
+    }
+    local function readTemp()
         if readfile and isfile and isfile(tempName) then
             local ok, bytes = pcall(readfile, tempName)
-            if delfile then pcall(delfile, tempName) end
             if ok and bytes and #bytes > 100 then
+                if delfile then pcall(delfile, tempName) end
                 return bytes
             end
         end
+        return nil
     end
+    local function waitTemp(sec)
+        local waited = 0
+        while waited < sec do
+            local b = readTemp()
+            if b then return b end
+            task.wait(0.1)
+            waited = waited + 0.1
+        end
+        return readTemp()
+    end
+    local tried = {}
+    for _, fn in ipairs(candidates) do
+        if type(fn) == "function" and not tried[tostring(fn)] then
+            tried[tostring(fn)] = true
+            local ok, res = pcall(fn, tempName)
+            dbg("screenshot: try " .. tostring(fn) .. " -> ok=" .. tostring(ok) .. " type=" .. typeof(res))
+            local b = waitTemp(1.2)
+            if b then
+                dbg("screenshot: captured via file, " .. tostring(#b) .. " bytes")
+                return b
+            end
+            if ok then
+                if type(res) == "string" and #res > 100 then
+                    dbg("screenshot: captured via return string, " .. tostring(#res) .. " bytes")
+                    return res
+                elseif type(res) == "table" and type(res.Content) == "string" and #res.Content > 100 then
+                    dbg("screenshot: captured via return table.Content")
+                    return res.Content
+                end
+            end
+            -- некоторые экзекьюторы делают скрин только без аргументов (возвращают байты/путь)
+            local ok2, res2 = pcall(fn)
+            local b2 = waitTemp(0.6)
+            if b2 then
+                dbg("screenshot: captured via file (no-arg), " .. tostring(#b2) .. " bytes")
+                return b2
+            end
+            if ok2 and type(res2) == "string" and #res2 > 100 then
+                dbg("screenshot: captured via return (no-arg), " .. tostring(#res2) .. " bytes")
+                return res2
+            end
+            if ok2 and type(res2) == "string" and readfile then
+                local okR, bytes = pcall(readfile, res2)
+                if okR and bytes and #bytes > 100 then
+                    dbg("screenshot: captured via return path: " .. tostring(res2))
+                    return bytes
+                end
+            end
+        end
+    end
+    dbg("screenshot: FAILED — no capture function or empty result")
     return nil
 end
 
@@ -1529,6 +1872,64 @@ task.spawn(function()
     end
 end)
 
+-- Экипированная команда (6 слотов hotbar) читается из PlayerGui.spawn_units.Lives.Frame.Units.<slot>:
+--   name (TextLabel) = имя юнита, Main.Level = уровень, Cost.text = цена,
+--   атрибут _equipped_frame_unit_uuid = UUID юнита (он же уходит в spawn_unit("{uuid}", CFrame)).
+-- get_player_team() в лобби возвращает nil, поэтому он не используется.
+local function readHotbarTeam()
+    local out = {}
+    local sg = PlayerGui:FindFirstChild("spawn_units")
+    local lives = sg and sg:FindFirstChild("Lives")
+    local frame = lives and lives:FindFirstChild("Frame")
+    local units = frame and frame:FindFirstChild("Units")
+    if not units then return out end
+    for _, slot in ipairs(units:GetChildren()) do
+        local slotNum = tonumber(slot.Name)
+        if slotNum then
+            local nameLbl = slot:FindFirstChild("name")
+            local mainF = slot:FindFirstChild("Main")
+            local lvlLbl = mainF and mainF:FindFirstChild("Level")
+            local costF = slot:FindFirstChild("Cost")
+            local costLbl = costF and costF:FindFirstChild("text")
+            local display = (nameLbl and nameLbl:IsA("TextLabel") and nameLbl.Text) or nil
+            local lvl = (lvlLbl and lvlLbl:IsA("TextLabel") and lvlLbl.Text) or nil
+            local cost = (costLbl and costLbl:IsA("TextLabel") and costLbl.Text) or nil
+            local okA, uuid = pcall(function() return slot:GetAttribute("_equipped_frame_unit_uuid") end)
+            uuid = okA and uuid or nil
+            if (display and display ~= "") or uuid then
+                table.insert(out, {
+                    slot = slotNum,
+                    name = (display and display ~= "") and display or "?",
+                    level = lvl,
+                    cost = cost,
+                    uuid = uuid
+                })
+            end
+        end
+    end
+    table.sort(out, function(a, b) return (a.slot or 0) < (b.slot or 0) end)
+    return out
+end
+
+local function teamCacheEquals(a, b)
+    local okA, ja = pcall(function() return HttpService:JSONEncode(a or {}) end)
+    local okB, jb = pcall(function() return HttpService:JSONEncode(b or {}) end)
+    return okA and okB and ja == jb
+end
+
+local function updateTeamCache(forceLog)
+    local team = readHotbarTeam()
+    if #team > 0 and not teamCacheEquals(team, Config.EquippedTeamCache) then
+        Config.EquippedTeamCache = team
+        saveConfig()
+        local okJ, js = pcall(function() return HttpService:JSONEncode(team) end)
+        dbg("equipped team updated: " .. (okJ and tostring(js) or "?"))
+    elseif forceLog then
+        dbg("hotbar team read: " .. tostring(#team) .. " slots")
+    end
+    return team
+end
+
 local function sendMatchWebhook(resultData, isTest)
     if not Config.WebhookURL or Config.WebhookURL == "" then return end
 
@@ -1562,29 +1963,43 @@ local function sendMatchWebhook(resultData, isTest)
     local trophies = fmtInt(statVal("trophies"))
 
     local E = {
-        USER    = "<:user_badge:1320000000000000001>",
-        GEMS    = "<a:aa_gems:1320000000000000002>",
-        GOLD    = "<a:aa_gold:1320000000000000003>",
-        TROPHY  = "<a:aa_trophy:1320000000000000004>",
-        CANDY   = "<:aa_candy:1320000000000000005>",
-        PEARL   = "<:aa_pearl:1320000000000000006>",
-        WIN     = "<a:crown_win:1320000000000000007>",
-        LOSE    = "<:skull_defeat:1320000000000000008>",
-        WAVE    = "<:wave_icon:1320000000000000009>",
-        DMG     = "<a:fire_dmg:1320000000000000010>",
-        UNIT    = "<:star_unit:1320000000000000011>"
+        USER    = "👤",
+        GEMS    = "💎",
+        GOLD    = "🪙",
+        TROPHY  = "🏆",
+        CANDY   = "🍬",
+        PEARL   = "🦪",
+        WIN     = "🏆",
+        LOSE    = "💀",
+        WAVE    = "🌊",
+        DMG     = "🔥",
+        UNIT    = "⭐"
     }
 
-    -- Экипированные юниты
+    -- Экипированные юниты: напрямую из hotbar (spawn_units), иначе из кэша конфига (лобби)
+    local teamList = readHotbarTeam()
+    if #teamList > 0 then
+        if not teamCacheEquals(teamList, Config.EquippedTeamCache) then
+            Config.EquippedTeamCache = teamList
+            saveConfig()
+        end
+    elseif type(Config.EquippedTeamCache) == "table" then
+        teamList = Config.EquippedTeamCache
+    end
+
     local unitsLines = {}
-    local spawnGui = PlayerGui:FindFirstChild("spawn_units")
-    local uFolder = spawnGui and spawnGui:FindFirstChild("Lives") and spawnGui["Lives"]:FindFirstChild("Frame") and spawnGui["Lives"]["Frame"]:FindFirstChild("Units")
-    if uFolder then
-        for _, slot in ipairs(uFolder:GetChildren()) do
-            local uVal = slot:FindFirstChild("unit")
-            if uVal and uVal.Value ~= nil then
-                table.insert(unitsLines, E.UNIT .. " " .. tostring(uVal.Value))
+    for _, entry in ipairs(teamList or {}) do
+        if type(entry) == "table" then
+            local line = E.UNIT .. " " .. tostring(entry.name or "?")
+            if entry.level and tostring(entry.level) ~= "" then
+                line = line .. " (Lv. " .. tostring(entry.level) .. ")"
             end
+            if entry.cost and tostring(entry.cost) ~= "" then
+                line = line .. " • " .. tostring(entry.cost) .. "¥"
+            end
+            table.insert(unitsLines, line)
+        elseif type(entry) == "string" then
+            table.insert(unitsLines, E.UNIT .. " " .. entry)
         end
     end
     local unitsText = (#unitsLines > 0) and table.concat(unitsLines, "\n") or E.UNIT .. " No equipped units data"
@@ -1709,7 +2124,7 @@ local function sendMatchWebhook(resultData, isTest)
 
     task.spawn(function()
         if imgBytes then
-            local boundary = "----NousigiBoundary" .. tostring(math.random(100000, 999999))
+            local boundary = "----ChasiMacroBoundary" .. tostring(math.random(100000, 999999))
             local bodyParts = {
                 "--" .. boundary .. "\r\n",
                 'Content-Disposition: form-data; name="payload_json"\r\n',
@@ -1721,19 +2136,30 @@ local function sendMatchWebhook(resultData, isTest)
                 imgBytes .. "\r\n",
                 "--" .. boundary .. "--\r\n"
             }
-            httpRequest({
+            local res = httpRequest({
                 Url = Config.WebhookURL,
                 Method = "POST",
                 Headers = {["Content-Type"] = "multipart/form-data; boundary=" .. boundary},
                 Body = table.concat(bodyParts)
             })
+            dbg("webhook multipart: status=" .. tostring(res and res.StatusCode) .. " body=" .. tostring(res and res.Body and tostring(res.Body):sub(1, 200)))
+            if not res then
+                local res2 = httpRequest({
+                    Url = Config.WebhookURL,
+                    Method = "POST",
+                    Headers = {["Content-Type"] = "application/json"},
+                    Body = payloadJson
+                })
+                dbg("webhook fallback json: status=" .. tostring(res2 and res2.StatusCode))
+            end
         else
-            httpRequest({
+            local res = httpRequest({
                 Url = Config.WebhookURL,
                 Method = "POST",
                 Headers = {["Content-Type"] = "application/json"},
                 Body = payloadJson
             })
+            dbg("webhook json: status=" .. tostring(res and res.StatusCode) .. " body=" .. tostring(res and res.Body and tostring(res.Body):sub(0, 200)))
         end
     end)
 end
@@ -1806,13 +2232,49 @@ SecMisc:Slider({
     end
 })
 
+local antiAfkRunning = false
+local function startAntiAfkMovement()
+    if antiAfkRunning then return end
+    antiAfkRunning = true
+    task.spawn(function()
+        while Config.AntiAFK and CURRENT_SESSION == getgenv().AA_Hub_Session do
+            local char = LocalPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health > 0 then
+                local ang = math.random() * math.pi * 2
+                local dir = Vector3.new(math.cos(ang), 0, math.sin(ang))
+                pcall(function() hum:Move(dir, true) end)
+                if math.random() < 0.6 then
+                    pcall(function() hum.Jump = true end)
+                end
+                task.wait(0.2 + math.random() * 0.45)
+                pcall(function() hum:Move(Vector3.zero, true) end)
+                if math.random() < 0.4 then
+                    pcall(function() hum.Jump = true end)
+                end
+                task.wait(0.15 + math.random() * 0.55)
+            else
+                task.wait(0.4)
+            end
+        end
+        antiAfkRunning = false
+    end)
+end
+
 SecMisc:Toggle({
-    Title = "Anti-AFK (Physical Walk)",
-    Desc = "Continuously walks slightly to prevent AFK kick",
+    Title = "Anti-AFK (Chaotic Walk & Jump)",
+    Desc = "Immediately runs in random directions and jumps to prevent AFK kick",
     Icon = "activity",
     Value = Config.AntiAFK,
-    Callback = function(v) Config.AntiAFK = v; saveConfig() end
+    Callback = function(v)
+        Config.AntiAFK = v
+        saveConfig()
+        if v then startAntiAfkMovement() end
+    end
 })
+if Config.AntiAFK then
+    task.delay(1, startAntiAfkMovement)
+end
 
 SecMisc:Toggle({
     Title = "Hide Player Name",
@@ -1858,6 +2320,38 @@ SecSettings:Button({
 -- 12. ФОНОВЫЕ ЦИКЛЫ (SUMMON, JOINER, HORDES, VOTE, ENDGAME)
 -- ==========================================
 dbg("section 12: background loops")
+
+-- Кэшируем экипированную команду из hotbar-интерфейса spawn_units (чтобы вебхук в матче её точно знал)
+task.spawn(function()
+    task.wait(2)
+    if CURRENT_SESSION == getgenv().AA_Hub_Session then
+        pcall(updateTeamCache, true)
+    end
+end)
+task.spawn(function()
+    while task.wait(10) do
+        if CURRENT_SESSION ~= getgenv().AA_Hub_Session then break end
+        if game.PlaceId == 8304191830 then
+            pcall(updateTeamCache)
+        end
+    end
+end)
+
+-- Обновляем кэш команды по событиям сервера (экипировка/снятие/реордер/override)
+task.spawn(function()
+    for _, evName in ipairs({"unit_equipped", "unit_unequipped", "equipped_units_reordered", "override_equipped_units", "loadout_slot_changed"}) do
+        local ev = ServerEvents:WaitForChild(evName, 10)
+        if ev then
+            ev.OnClientEvent:Connect(function(...)
+                if CURRENT_SESSION ~= getgenv().AA_Hub_Session then return end
+                dbg("team event: " .. evName)
+                task.delay(0.5, function()
+                    pcall(updateTeamCache, true)
+                end)
+            end)
+        end
+    end
+end)
 task.spawn(function()
     local hatchEv = ServerEvents:WaitForChild("units_hatched_through_banner", 15)
     if hatchEv then
@@ -2071,7 +2565,7 @@ task.spawn(function()
             end
             local arenaLoc = getArenaLocation()
             local arenaWanted = Config.AutoArenaJoin or getgenv().AA_PendingArenaStart or Config.PendingArenaStart
-            if arenaLoc == "arena" and Config.AutoNextFloor then arenaWanted = true end
+            -- если Auto Join Selected Arena Mode выключен и нет pending — ничего не запускаем в арене
             if arenaWanted and arenaLoc and (tick() - lastArenaAttempt >= 7) then
                 if arenaLoc == "arena" then
                     lastArenaAttempt = tick()
@@ -2082,7 +2576,7 @@ task.spawn(function()
                 elseif arenaLoc == "lobby" then
                     lastArenaAttempt = tick()
                     dbg("auto arena: entering arena job...")
-                    enterArenaLobby()
+                    enterArenaLobby(true)
                 end
             end
         end
@@ -2182,19 +2676,9 @@ task.spawn(function()
 end)
 
 task.spawn(function()
-    local dir = 1
     while task.wait(2) do
         if CURRENT_SESSION ~= getgenv().AA_Hub_Session then break end
         local char = LocalPlayer.Character
-        if Config.AntiAFK and char then
-            local hum = char:FindFirstChildOfClass("Humanoid")
-            if hum then
-                dir = -dir
-                hum:Move(Vector3.new(dir, 0, 0), true)
-                task.wait(0.3)
-                hum:Move(Vector3.new(0, 0, 0), true)
-            end
-        end
         if Config.HideName and char then
             for _, d in ipairs(char:GetDescendants()) do
                 if d:IsA("BillboardGui") then d.Enabled = false end
@@ -2233,37 +2717,59 @@ task.spawn(function()
         local isArenaMatch = (type(arenaStats) == "table" and (arenaStats.floor_from ~= nil or arenaStats.floor ~= nil))
             or titleStr:lower():find("climb") ~= nil
             or ((Config.InArenaRun or getgenv().AA_InArenaRun) and game.PlaceId ~= 8304191830)
+        local isRepeatMode = (Config.ArenaMode == "Floor Replay" or Config.ArenaMode == "Training")
+
+        local function leaveAndRepeatArena()
+            -- повтор того же этажа: выходим в лобби, авто-цикл заново откроет портал на этот же этаж
+            setArenaPending(true)
+            task.wait(0.4)
+            pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("leave") end)
+            task.wait(0.4)
+            pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
+            for _, obj in ipairs(PlayerGui:GetDescendants()) do
+                if obj:IsA("TextButton") and obj.Visible then
+                    local t = obj.Text:lower()
+                    if t:find("return") or t:find("leave") then
+                        triggerButton(obj)
+                    end
+                end
+            end
+        end
 
         if isArenaMatch then
             -- Сервер сам присылает этажи в arena_stats: floor_from — пройденный, floor — следующий.
             local floorFrom = tonumber(arenaStats and arenaStats.floor_from) or tonumber(arenaStats and arenaStats.match_floor) or tonumber(Config.ArenaFloor) or 1
             local floorNext = tonumber(arenaStats and arenaStats.floor) or (floorFrom + 1)
-            local newFloor = isWin and floorNext or floorFrom
+            local newFloor = floorFrom
+            if isWin and not isRepeatMode then
+                newFloor = floorNext
+            end
             if Config.ArenaFloor ~= newFloor then
                 Config.ArenaFloor = newFloor
                 saveConfig()
+                updateArenaFloorDisplay()
             end
         end
 
         if Config.AutoNextFloor and isArenaMatch then
-            -- Floor Climb: set_game_finished_vote("replay") запускает СЛЕДУЮЩИЙ этаж в этом же матче
-            -- (match_rematch_started -> _heavens_arena_floor = floor+1). В лобби уходить не нужно.
-            if isWin then
-                notify("Auto Next Floor", "Floor cleared! Starting Floor " .. tostring(Config.ArenaFloor), "chevrons-up", 4)
+            if isRepeatMode then
+                notify("Auto Next Floor", "Repeating Floor " .. tostring(Config.ArenaFloor) .. " (" .. tostring(Config.ArenaMode) .. ")", "rotate-ccw", 4)
+                leaveAndRepeatArena()
             else
-                notify("Auto Next Floor", "Defeat - retrying Floor " .. tostring(Config.ArenaFloor), "rotate-ccw", 4)
-            end
-            local okV, resV = pcall(function()
-                return Endpoints["set_game_finished_vote"]:InvokeServer("replay")
-            end)
-            dbg("arena next floor vote: " .. tostring(okV) .. " / " .. tostring(resV))
-            if not okV or resV == false then
-                -- fallback: выйти в лобби, авто-цикл заново откроет портал на нужный этаж
-                setArenaPending(true)
-                task.wait(0.4)
-                pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("leave") end)
-                task.wait(0.4)
-                pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
+                -- Floor Climb: set_game_finished_vote("replay") запускает СЛЕДУЮЩИЙ этаж в этом же матче
+                -- (match_rematch_started -> _heavens_arena_floor = floor+1). В лобби уходить не нужно.
+                if isWin then
+                    notify("Auto Next Floor", "Floor cleared! Starting Floor " .. tostring(Config.ArenaFloor), "chevrons-up", 4)
+                else
+                    notify("Auto Next Floor", "Defeat - retrying Floor " .. tostring(Config.ArenaFloor), "rotate-ccw", 4)
+                end
+                local okV, resV = pcall(function()
+                    return Endpoints["set_game_finished_vote"]:InvokeServer("replay")
+                end)
+                dbg("arena next floor vote: " .. tostring(okV) .. " / " .. tostring(resV))
+                if not okV or resV == false then
+                    leaveAndRepeatArena()
+                end
             end
         elseif Config.AutoNext and not isArenaMatch then
             -- Обычные (story/raid) матчи: "next_story" -> следующий акт/этап через match_rematch_started
@@ -2292,13 +2798,18 @@ task.spawn(function()
                 pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
             end
         elseif Config.AutoReplay then
-            notify("Match Finished", "Auto Replay triggered", "rotate-ccw", 3)
-            pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("replay") end)
-            task.wait(0.4)
-            pcall(function() Endpoints["request_auto_restart"]:InvokeServer() end)
-            for _, obj in ipairs(PlayerGui:GetDescendants()) do
-                if obj:IsA("TextButton") and obj.Visible and obj.Text:lower():find("replay") then
-                    triggerButton(obj)
+            if isArenaMatch and isRepeatMode then
+                notify("Auto Replay", "Repeating Floor " .. tostring(Config.ArenaFloor) .. " (" .. tostring(Config.ArenaMode) .. ")", "rotate-ccw", 4)
+                leaveAndRepeatArena()
+            else
+                notify("Match Finished", "Auto Replay triggered", "rotate-ccw", 3)
+                pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("replay") end)
+                task.wait(0.4)
+                pcall(function() Endpoints["request_auto_restart"]:InvokeServer() end)
+                for _, obj in ipairs(PlayerGui:GetDescendants()) do
+                    if obj:IsA("TextButton") and obj.Visible and obj.Text:lower():find("replay") then
+                        triggerButton(obj)
+                    end
                 end
             end
         elseif Config.AutoLeave then

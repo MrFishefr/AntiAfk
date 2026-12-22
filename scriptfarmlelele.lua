@@ -149,11 +149,13 @@ local Config = {
     AutoReplay = false,
     AutoNext = false,
     AutoNextFloor = false,
+    AutoLeaveArenaDefeat = true,
     AutoLeave = false,
     InArenaRun = false,
     Render3D = true,
     AutoExecEnabled = true,
     SelectedMacro = "",
+    AutoPlayMacro = false,
     WebhookURL = "",
     SendMatchResults = false,
     SendMatchScreenshot = true,
@@ -309,6 +311,7 @@ dbg("section 3: macro engine")
 local MacroState = {
     IsRecording = false,
     IsPlaying = false,
+    MatchEnded = false,
     RecordedSteps = {},
     OnStepLogged = nil
 }
@@ -1155,6 +1158,17 @@ SecArena:Toggle({
     end
 })
 
+SecArena:Toggle({
+    Title = "Auto Leave on Defeat",
+    Desc = "If you lose once in arena (Floor Climb/Fight) - automatically leave to Heaven's Stadium lobby",
+    Icon = "log-out",
+    Value = Config.AutoLeaveArenaDefeat,
+    Callback = function(v)
+        Config.AutoLeaveArenaDefeat = v
+        saveConfig()
+    end
+})
+
 -- Игровые настройки хордов (из дампов): toggle_setting("auto_skip_horde", bool) / toggle_setting("never_skip_horde", bool)
 -- Три состояния хордов в игре: Ask / Yes / No
 --   Yes (On):  auto_skip_horde = true,  never_skip_horde = false -> скипает хорды
@@ -1398,60 +1412,137 @@ RecordToggle = SecMacro:Toggle({
     end
 })
 
-PlayToggle = SecMacro:Toggle({
-    Title = "Play Macro (Money-Based)",
-    Desc = "Waits for required Yen before executing each step",
-    Icon = "play",
-    Value = false,
-    Callback = function(v)
-        if v then
-            if Config.SelectedMacro == "" or Config.SelectedMacro == "None" then
-                notify("Macro", "Select a macro first!", "triangle-alert", 3)
-                pcall(function()
-                    if PlayToggle and PlayToggle.Set then PlayToggle:Set(false) end
-                end)
-                return
-            end
+local MacroPlayToken = 0
+
+-- Бесконечное воспроизведение: каждый матч заново проходит шаги макроса.
+local function beginMacroPlayback()
+    if MacroState.IsPlaying then return true end
+    if Config.SelectedMacro == "" or Config.SelectedMacro == "None" then
+        return false, "Select a macro first!"
+    end
+    local firstSteps = loadMacro(Config.SelectedMacro)
+    if #firstSteps == 0 then
+        return false, "Selected macro is empty!"
+    end
+    MacroState.IsPlaying = true
+    MacroState.MatchEnded = false
+    MacroPlayToken = MacroPlayToken + 1
+    local myToken = MacroPlayToken
+
+    task.spawn(function()
+        while MacroState.IsPlaying and CURRENT_SESSION == getgenv().AA_Hub_Session and myToken == MacroPlayToken do
             local steps = loadMacro(Config.SelectedMacro)
             if #steps == 0 then
-                notify("Macro", "Selected macro is empty!", "triangle-alert", 3)
-                pcall(function()
-                    if PlayToggle and PlayToggle.Set then PlayToggle:Set(false) end
-                end)
-                return
+                setMacroStatus("Macro is empty — playback stopped.")
+                break
             end
-            MacroState.IsPlaying = true
-            task.spawn(function()
-                for i, st in ipairs(steps) do
-                    if not MacroState.IsPlaying or CURRENT_SESSION ~= getgenv().AA_Hub_Session then break end
-                    local reqCost = tonumber(st.cost) or 0
-                    if reqCost > 0 then
-                        setMacroStatus(string.format("[Step %d/%d] Waiting for %d¥ -> %s", i, #steps, reqCost, st.remote))
-                        while MacroState.IsPlaying and CURRENT_SESSION == getgenv().AA_Hub_Session and getCurrentYen() < reqCost do
-                            task.wait(0.25)
-                        end
+            MacroState.MatchEnded = false
+
+            for i, st in ipairs(steps) do
+                if not MacroState.IsPlaying or MacroState.MatchEnded or CURRENT_SESSION ~= getgenv().AA_Hub_Session or myToken ~= MacroPlayToken then break end
+                local reqCost = tonumber(st.cost) or 0
+                if reqCost > 0 then
+                    setMacroStatus(string.format("[Step %d/%d] Waiting for %d¥ -> %s", i, #steps, reqCost, st.remote))
+                    while MacroState.IsPlaying and not MacroState.MatchEnded and CURRENT_SESSION == getgenv().AA_Hub_Session and myToken == MacroPlayToken and getCurrentYen() < reqCost do
+                        task.wait(0.25)
                     end
-                    if not MacroState.IsPlaying or CURRENT_SESSION ~= getgenv().AA_Hub_Session then break end
-                    setMacroStatus(string.format("[EXEC %d/%d] %s", i, #steps, st.remote))
-                    local rem = Endpoints:FindFirstChild(st.remote)
-                    if rem then
-                        local realArgs = deserializeVal(st.args)
-                        pcall(function() rem:InvokeServer(unpack(realArgs)) end)
-                    end
-                    task.wait(0.35)
                 end
-                MacroState.IsPlaying = false
-                setMacroStatus("Finished all macro steps.")
-                pcall(function()
-                    if PlayToggle and PlayToggle.Set then PlayToggle:Set(false) end
+                if not MacroState.IsPlaying or MacroState.MatchEnded or CURRENT_SESSION ~= getgenv().AA_Hub_Session or myToken ~= MacroPlayToken then break end
+                setMacroStatus(string.format("[EXEC %d/%d] %s", i, #steps, st.remote))
+                local rem = Endpoints:FindFirstChild(st.remote)
+                if rem then
+                    local realArgs = deserializeVal(st.args)
+                    pcall(function() rem:InvokeServer(unpack(realArgs)) end)
+                end
+                task.wait(0.35)
+            end
+
+            if not MacroState.IsPlaying or CURRENT_SESSION ~= getgenv().AA_Hub_Session or myToken ~= MacroPlayToken then break end
+
+            if not MacroState.MatchEnded then
+                setMacroStatus("All steps done. Waiting for match end...")
+                while MacroState.IsPlaying and not MacroState.MatchEnded and CURRENT_SESSION == getgenv().AA_Hub_Session and myToken == MacroPlayToken do
+                    task.wait(0.5)
+                end
+            end
+            if not MacroState.IsPlaying or CURRENT_SESSION ~= getgenv().AA_Hub_Session or myToken ~= MacroPlayToken then break end
+
+            setMacroStatus("Match ended. Waiting for next match...")
+            while MacroState.IsPlaying and MacroState.MatchEnded and CURRENT_SESSION == getgenv().AA_Hub_Session and myToken == MacroPlayToken do
+                task.wait(0.5)
+            end
+            if not MacroState.IsPlaying or CURRENT_SESSION ~= getgenv().AA_Hub_Session or myToken ~= MacroPlayToken then break end
+            setMacroStatus("New match detected -> playing macro again")
+            task.wait(1.0)
+        end
+
+        if myToken == MacroPlayToken then
+            MacroState.IsPlaying = false
+            MacroState.MatchEnded = false
+        end
+    end)
+    return true
+end
+
+PlayToggle = SecMacro:Toggle({
+    Title = "Play Macro (Money-Based)",
+    Desc = "Infinite loop: runs the macro again every match; waits for Yen before each step",
+    Icon = "play",
+    Value = Config.AutoPlayMacro,
+    Callback = function(v)
+        if v then
+            Config.AutoPlayMacro = true
+            saveConfig()
+            local ok, err = beginMacroPlayback()
+            if not ok then
+                Config.AutoPlayMacro = false
+                saveConfig()
+                notify("Macro", err or "Cannot start macro", "triangle-alert", 3)
+                task.defer(function()
+                    pcall(function()
+                        if PlayToggle and PlayToggle.Set then PlayToggle:Set(false) end
+                    end)
                 end)
-            end)
+            end
         else
             MacroState.IsPlaying = false
+            MacroState.MatchEnded = false
+            MacroPlayToken = MacroPlayToken + 1
+            Config.AutoPlayMacro = false
+            saveConfig()
             setMacroStatus("Playback stopped.")
         end
     end
 })
+
+-- Авто-возобновление после загрузки/телепорта: если Play был включён, в матче макрос стартует сам
+task.spawn(function()
+    task.wait(2)
+    if Config.AutoPlayMacro and game.PlaceId ~= 8304191830 and CURRENT_SESSION == getgenv().AA_Hub_Session then
+        local ok, err = beginMacroPlayback()
+        if ok then
+            dbg("macro auto-resumed after load (infinite mode)")
+        else
+            dbg("macro auto-resume failed: " .. tostring(err))
+        end
+    end
+end)
+
+-- Новый матч (rematch/replay) — снимаем флаг MatchEnded, чтобы цикл макроса запустился заново
+task.spawn(function()
+    for _, evName in ipairs({"match_rematch_ready", "replay_started"}) do
+        local ev = ServerEvents:WaitForChild(evName, 20)
+        if ev then
+            ev.OnClientEvent:Connect(function()
+                if CURRENT_SESSION ~= getgenv().AA_Hub_Session then return end
+                if MacroState.MatchEnded then
+                    MacroState.MatchEnded = false
+                    dbg("macro: new match started (" .. evName .. ")")
+                end
+            end)
+        end
+    end
+end)
 
 
 -- ==========================================
@@ -2789,10 +2880,9 @@ task.spawn(function()
             stopRecording(isWin and "victory" or "defeat")
         end
         if MacroState.IsPlaying then
-            MacroState.IsPlaying = false
-            pcall(function()
-                if PlayToggle and PlayToggle.Set then PlayToggle:Set(false) end
-            end)
+            -- не останавливаем макрос: помечаем конец матча, после старта следующего макрос пойдёт по шагам заново
+            MacroState.MatchEnded = true
+            dbg("macro: match ended, waiting for next match")
         end
 
         task.wait(1.2)
@@ -2842,6 +2932,28 @@ task.spawn(function()
             end
         end
 
+        -- Автолив в лобби Heaven's Stadium при поражении в арене (1 луз = выходим в лобби)
+        local arenaDefeatAutoLeave = isArenaMatch and (not isWin) and Config.AutoLeaveArenaDefeat
+        if arenaDefeatAutoLeave then
+            if Config.AutoNextFloor or Config.AutoReplay then
+                setArenaPending(true) -- после возврата в лобби авто-цикл заново откроет портал с новым этажом
+            end
+            notify("Arena", "Defeat! Floor dropped to " .. tostring(Config.ArenaFloor) .. " — leaving to Heaven's Stadium lobby...", "log-out", 4)
+            task.spawn(function()
+                task.wait(0.8)
+                pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("leave") end)
+                task.wait(0.5)
+                if game.PlaceId ~= 8304191830 then
+                    pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
+                end
+                for _ = 1, 6 do
+                    task.wait(1.0)
+                    if game.PlaceId == 8304191830 then break end
+                    pcall(function() Endpoints["teleport_back_to_lobby"]:InvokeServer() end)
+                end
+            end)
+        end
+
         if Config.AutoNextFloor and isArenaMatch then
             if isWin then
                 notify("Auto Next Floor", "Floor finished! Replay -> next/same floor...", "chevrons-up", 4)
@@ -2855,8 +2967,10 @@ task.spawn(function()
             else
                 -- Поражение: replay недоступен (сервер отвечает false и сам возвращает в лобби через ~7с).
                 -- Max доступный этаж уже опущен на 1 (arena_stats.floor).
-                notify("Auto Next Floor", "Defeat! Floor dropped to " .. tostring(Config.ArenaFloor) .. " - returning to lobby...", "skull", 4)
-                setArenaPending(true)
+                if not arenaDefeatAutoLeave then
+                    notify("Auto Next Floor", "Defeat! Floor dropped to " .. tostring(Config.ArenaFloor) .. " - returning to lobby...", "skull", 4)
+                    setArenaPending(true)
+                end
             end
         elseif Config.AutoNext and not isArenaMatch then
             -- Обычные (story/raid) матчи: "next_story" -> следующий акт/этап через match_rematch_started
@@ -2896,8 +3010,10 @@ task.spawn(function()
                         leaveAndRepeatArena()
                     end
                 else
-                    notify("Auto Replay", "Defeat! Floor dropped to " .. tostring(Config.ArenaFloor) .. " - returning to lobby...", "skull", 4)
-                    setArenaPending(true)
+                    if not arenaDefeatAutoLeave then
+                        notify("Auto Replay", "Defeat! Floor dropped to " .. tostring(Config.ArenaFloor) .. " - returning to lobby...", "skull", 4)
+                        setArenaPending(true)
+                    end
                 end
             else
                 notify("Match Finished", "Auto Replay triggered", "rotate-ccw", 3)
@@ -2910,7 +3026,7 @@ task.spawn(function()
                     end
                 end
             end
-        elseif Config.AutoLeave then
+        elseif Config.AutoLeave and not arenaDefeatAutoLeave then
             notify("Match Finished", "Returning to Lobby...", "log-out", 3)
             pcall(function() Endpoints["set_game_finished_vote"]:InvokeServer("leave") end)
             task.wait(0.4)

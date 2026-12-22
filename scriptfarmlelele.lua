@@ -344,6 +344,7 @@ local MacroState = {
 local MACRO_WHITELIST = {
     spawn_unit = true,
     upgrade_unit_ingame = true,
+    set_auto_upgrade = true,
     sell_unit_ingame = true,
     change_priority = true,
     upgrade_worker = true,
